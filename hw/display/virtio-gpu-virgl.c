@@ -48,6 +48,11 @@ struct virtio_gpu_virgl_resource {
     struct virtio_gpu_simple_resource base;
     MemoryRegion *mr;
     void *map_fixed;
+#ifdef _WIN32
+    GLuint pbo, texture;
+    uint64_t allocation;
+    uint32_t width, height;
+#endif
 };
 
 static struct virtio_gpu_virgl_resource *
@@ -426,6 +431,122 @@ static void virgl_cmd_create_resource_3d(VirtIOGPU *g,
     virgl_renderer_resource_create(&args, NULL, 0);
 }
 
+#ifdef _WIN32
+/* Windows Venus exposes row-major scanouts as NT allocations. Keep an
+ * immutable unpack buffer per blob, never confuse a renderer token with
+ * a CRT fd. A GPU-side copy handles arbitrary pitch and BGR ordering. */
+static void win32_release_blob(struct virtio_gpu_virgl_resource *res)
+{
+    if (res->pbo || res->texture) {
+        glDeleteBuffers(1, &res->pbo);
+        glDeleteTextures(1, &res->texture);
+        res->pbo = res->texture = 0;
+    }
+}
+
+static bool win32_import_blob(struct virtio_gpu_virgl_resource *res,
+                              const struct virtio_gpu_framebuffer *fb)
+{
+    typedef int (*ExportMemory)(uint32_t, void **, uint8_t *, uint8_t *,
+                                uint64_t *, uint32_t *);
+    HMODULE dll = GetModuleHandleW(L"libvirglrenderer-1.dll");
+    ExportMemory export_memory = dll ? (ExportMemory)(void *)GetProcAddress(
+        dll, "virgl_renderer_export_win32_memory") : NULL;
+    uint8_t uuid[16], driver[16], gl_uuid[16], gl_driver[16];
+    uint32_t type;
+    uint64_t size;
+    HANDLE handle;
+    GLuint memory = 0;
+    GLenum err;
+
+    if (fb->stride % 4 || fb->offset % 4 ||
+        (fb->format != PIXMAN_a8r8g8b8 && fb->format != PIXMAN_x8r8g8b8 &&
+         fb->format != PIXMAN_a8b8g8r8 && fb->format != PIXMAN_x8b8g8r8)) {
+        return false;
+    }
+    /* Guest blob sizes include page padding absent from VkDeviceMemory. */
+    uint64_t end = fb->offset + (uint64_t)(fb->height - 1) * fb->stride +
+                   (uint64_t)fb->width * 4;
+    if (res->pbo) {
+        return end <= res->allocation && res->width == fb->width && res->height == fb->height;
+    }
+    if (!export_memory ||
+        export_memory(res->base.resource_id, &handle, uuid, driver, &size, &type)) {
+        error_report("scanout: missing Win32 memory for blob %u (token %d)",
+                     res->base.resource_id, res->base.dmabuf_fd);
+        return false;
+    }
+    qemu_log_mask(LOG_GUEST_ERROR, "scanout: blob=%u token=%d size=%" PRIu64
+                  " type=%u format=%x stride=%u offset=%u GL=%s\n",
+                  res->base.resource_id, res->base.dmabuf_fd, size, type,
+                  fb->format, fb->stride, fb->offset, glGetString(GL_RENDERER));
+    if (size < end || size > INT64_MAX ||
+        !epoxy_has_gl_extension("GL_EXT_memory_object_win32") ||
+        !epoxy_has_gl_extension("GL_ARB_direct_state_access")) {
+        CloseHandle(handle);
+        return false;
+    }
+
+    glGetUnsignedBytei_vEXT(GL_DEVICE_UUID_EXT, 0, gl_uuid);
+    glGetUnsignedBytevEXT(GL_DRIVER_UUID_EXT, gl_driver);
+    if (glGetError() || memcmp(uuid, gl_uuid, 16) ||
+        memcmp(driver, gl_driver, 16)) {
+        error_report("scanout: mismatched Vulkan/GL adapter or driver");
+        CloseHandle(handle);
+        return false;
+    }
+    glCreateMemoryObjectsEXT(1, &memory);
+    glImportMemoryWin32HandleEXT(memory, size, GL_HANDLE_TYPE_OPAQUE_WIN32_EXT,
+                                 handle);
+    CloseHandle(handle);
+    glCreateBuffers(1, &res->pbo);
+    glNamedBufferStorageMemEXT(res->pbo, size, memory, 0);
+    glDeleteMemoryObjectsEXT(1, &memory);
+    glCreateTextures(GL_TEXTURE_2D, 1, &res->texture);
+    glTextureStorage2D(res->texture, 1, GL_RGBA8, fb->width, fb->height);
+    err = glGetError();
+    if (err) {
+        error_report("scanout: memory import failed GL %#x", err);
+        win32_release_blob(res);
+        return false;
+    }
+    res->allocation = size;
+    res->width = fb->width;
+    res->height = fb->height;
+    return true;
+}
+
+static bool win32_copy_blob(struct virtio_gpu_virgl_resource *res,
+                            const struct virtio_gpu_framebuffer *fb)
+{
+    GLint buffer, row, alignment;
+    GLenum format = (fb->format == PIXMAN_a8r8g8b8 ||
+                     fb->format == PIXMAN_x8r8g8b8) ? GL_BGRA : GL_RGBA;
+
+    glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &buffer);
+    glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row);
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, res->pbo);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, fb->stride / 4);
+    glTextureSubImage2D(res->texture, 0, 0, 0, fb->width, fb->height,
+                        format, GL_UNSIGNED_BYTE, (void *)(uintptr_t)fb->offset);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, row);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, alignment);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, buffer);
+    /* Finish reading before acknowledging FLUSH and allowing buffer reuse. */
+    glFinish();
+    if (getenv("WINQ_SAMPLE")) {
+        uint32_t pixel = 0;
+        glGetTextureSubImage(res->texture, 0, fb->width / 4, fb->height / 3, 0,
+                             1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, 4, &pixel);
+        qemu_log_mask(LOG_GUEST_ERROR, "scanout: texture=%u sample=%08x\n",
+                      res->texture, pixel);
+    }
+    return glGetError() == GL_NO_ERROR;
+}
+#endif
+
 static int
 virtio_gpu_virgl_resource_unref(VirtIOGPU *g,
                                 struct virtio_gpu_virgl_resource *res,
@@ -448,6 +569,9 @@ virtio_gpu_virgl_resource_unref(VirtIOGPU *g,
     virtio_gpu_disable_scanout_for_resource(g, res->base.resource_id);
 
     virgl_renderer_force_ctx_0();
+#ifdef _WIN32
+    win32_release_blob(res);
+#endif
     virgl_renderer_resource_detach_iov(res->base.resource_id,
                                        &res_iovs,
                                        &num_iovs);
@@ -562,6 +686,15 @@ static void virgl_cmd_resource_flush(VirtIOGPU *g,
         if (g->parent_obj.scanout[i].resource_id != rf.resource_id) {
             continue;
         }
+#ifdef _WIN32
+        struct virtio_gpu_virgl_resource *res =
+            virtio_gpu_virgl_find_resource(g, rf.resource_id);
+        if (res && res->pbo &&
+            !win32_copy_blob(res, &g->parent_obj.scanout[i].fb)) {
+            cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
+            return;
+        }
+#endif
         virtio_gpu_rect_update(g, i, rf.r.x, rf.r.y, rf.r.width, rf.r.height);
     }
 }
@@ -1046,6 +1179,21 @@ static void virgl_cmd_set_scanout_blob(VirtIOGPU *g,
     }
 
     g->parent_obj.enable = 1;
+#ifdef _WIN32
+    if (getenv("WINQ_BLOB_GL")) {
+        QemuConsole *con = g->parent_obj.scanout[ss.scanout_id].con;
+        fb.width = ss.r.width;
+        fb.height = ss.r.height;
+        if (!win32_import_blob(res, &fb)) {
+            cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
+            return;
+        }
+        qemu_console_resize(con, fb.width, fb.height);
+        qemu_console_gl_scanout_texture(con, res->texture, false,
+                                        fb.width, fb.height, 0, 0,
+                                        fb.width, fb.height, NULL);
+    } else
+#endif
     if (virtio_gpu_update_dmabuf(g, ss.scanout_id, &res->base, &fb, &ss.r)) {
         qemu_log_mask(LOG_GUEST_ERROR, "%s: failed to update dmabuf\n",
                       __func__);
