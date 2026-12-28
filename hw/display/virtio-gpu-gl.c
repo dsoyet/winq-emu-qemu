@@ -190,6 +190,9 @@ static void virtio_gpu_gl_device_unrealize(DeviceState *qdev)
             timer_free(gl->print_stats);
         }
         timer_free(gl->fence_poll);
+#ifdef _WIN32
+        virtio_gpu_virgl_release_native(g);
+#endif
         virgl_renderer_cleanup(NULL);
     }
 
