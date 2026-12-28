@@ -581,6 +581,11 @@ virtio_gpu_virgl_resource_unref(VirtIOGPU *g,
     }
 #endif
 
+#ifdef WINQ_VULKAN
+    if (g->parent_obj.scanout[0].resource_id == res->base.resource_id) {
+        wv_detach(g, 0);
+    }
+#endif
     virtio_gpu_disable_scanout_for_resource(g, res->base.resource_id);
 #ifdef WINQ_VULKAN
     wv_release(g, res);
@@ -755,6 +760,9 @@ static void virgl_cmd_set_scanout(VirtIOGPU *g,
     g->parent_obj.enable = 1;
 
     if (!ss.resource_id) {
+#ifdef WINQ_VULKAN
+        wv_detach(g, ss.scanout_id);
+#endif
         virtio_gpu_disable_scanout(g, ss.scanout_id);
         return;
     }
@@ -783,6 +791,9 @@ static void virgl_cmd_set_scanout(VirtIOGPU *g,
         return;
     }
 
+#ifdef WINQ_VULKAN
+    wv_detach(g, ss.scanout_id);
+#endif
     virtio_gpu_release_scanout_dmabuf(g, ss.scanout_id);
 
     qemu_console_resize(g->parent_obj.scanout[ss.scanout_id].con,
@@ -1184,6 +1195,9 @@ static void virgl_cmd_set_scanout_blob(VirtIOGPU *g,
     }
 
     if (ss.resource_id == 0) {
+#ifdef WINQ_VULKAN
+        wv_detach(g, ss.scanout_id);
+#endif
         virtio_gpu_disable_scanout(g, ss.scanout_id);
         return;
     }

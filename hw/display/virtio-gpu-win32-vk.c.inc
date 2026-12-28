@@ -10,6 +10,11 @@
  * its HWND, including while WSI calls synchronously dispatch messages.
  */
 
+#include "qemu/event_notifier.h"
+#include "qemu/main-loop.h"
+#include "ui/input.h"
+#include "ui/kbd-state.h"
+
 #define WV_FUNCS(F) \
     F(CreateInstance) F(DestroyInstance) F(EnumeratePhysicalDevices) \
     F(GetPhysicalDeviceProperties2) F(GetPhysicalDeviceMemoryProperties) \
@@ -43,6 +48,8 @@ typedef struct WinVk {
     VkFence acquired;
     HWND hwnd;
     HANDLE thread;
+    QemuConsole *con;
+    struct WinVkWindow *window;
     VkSurfaceKHR surface;
     VkSwapchainKHR swap;
     VkExtent2D extent;
@@ -63,9 +70,154 @@ typedef struct WinVk {
 } while (0)
 #define WV_HANDLE VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT
 
+/* WSI may send synchronous messages while QEMU holds the BQL. The HWND
+ * thread only copies events into a single-producer FIFO. No QEMU device or
+ * console pointers cross the FIFO. A stalled window can outlive the GPU. */
+typedef struct WinVkEvent {
+    UINT msg;
+    WPARAM wp;
+    LPARAM lp;
+    RECT client;
+} WinVkEvent;
+
+typedef struct WinVkWindow {
+    HANDLE ready;
+    HWND hwnd;
+    LONG complete, refs;
+    EventNotifier notify;
+    WinVkEvent fifo[256];
+    unsigned head, tail;
+    bool overflow;
+
+    /* QEMU main loop only */
+    QemuConsole *con;
+    QKbdState *kbd;
+    uint32_t buttons;
+    int x, y;
+    bool positioned;
+} WinVkWindow;
+
+static void wv_unref_window(WinVkWindow *w)
+{
+    if (!InterlockedDecrement(&w->refs)) {
+        event_notifier_cleanup(&w->notify);
+        CloseHandle(w->ready);
+        g_free(w);
+    }
+}
+
+static void wv_buttons(WinVkWindow *w, uint32_t state)
+{
+    static uint32_t map[INPUT_BUTTON__MAX] = {
+        [INPUT_BUTTON_LEFT] = MK_LBUTTON,
+        [INPUT_BUTTON_MIDDLE] = MK_MBUTTON,
+        [INPUT_BUTTON_RIGHT] = MK_RBUTTON,
+    };
+
+    qemu_input_update_buttons(w->con, map, w->buttons, state);
+    w->buttons = state;
+}
+
+static void wv_lift(WinVkWindow *w)
+{
+    qkbd_state_lift_all_keys(w->kbd);
+    wv_buttons(w, 0);
+    w->positioned = false;
+    qemu_input_event_sync();
+}
+
+static void wv_drain(EventNotifier *notify)
+{
+    WinVkWindow *w = container_of(notify, WinVkWindow, notify);
+    unsigned tail;
+
+    event_notifier_test_and_clear(notify);
+    tail = qatomic_load_acquire(&w->tail);
+    while (w->head != tail) {
+        WinVkEvent e = w->fifo[w->head];
+        unsigned code;
+        InputButton wheel;
+        int x = (short)LOWORD(e.lp), y = (short)HIWORD(e.lp);
+
+        qatomic_store_release(&w->head, (w->head + 1) % ARRAY_SIZE(w->fifo));
+        switch (e.msg) {
+        case WM_KILLFOCUS:
+            wv_lift(w);
+            continue;
+        case WM_CAPTURECHANGED:
+            wv_buttons(w, 0);
+            break;
+        case WM_KEYDOWN:
+        case WM_KEYUP:
+        case WM_SYSKEYDOWN:
+        case WM_SYSKEYUP:
+            code = (HIWORD(e.lp) & 0x7f) | ((e.lp & (1 << 24)) ? 0x80 : 0);
+            code = qemu_input_key_number_to_linux(code);
+            if (code) {
+                qkbd_state_key_event(w->kbd, code,
+                                     e.msg == WM_KEYDOWN || e.msg == WM_SYSKEYDOWN);
+            }
+            continue;
+        case WM_MOUSEWHEEL:
+            wheel = GET_WHEEL_DELTA_WPARAM(e.wp) > 0 ?
+                    INPUT_BUTTON_WHEEL_UP : INPUT_BUTTON_WHEEL_DOWN;
+            qemu_input_queue_btn(w->con, wheel, true);
+            qemu_input_event_sync();
+            qemu_input_queue_btn(w->con, wheel, false);
+            break;
+        default:
+            if (qemu_input_is_absolute(w->con)) {
+                int xmax = MAX(e.client.right - 1, 1);
+                int ymax = MAX(e.client.bottom - 1, 1);
+                qemu_input_queue_abs(w->con, INPUT_AXIS_X, CLAMP(x, 0, xmax), 0, xmax);
+                qemu_input_queue_abs(w->con, INPUT_AXIS_Y, CLAMP(y, 0, ymax), 0, ymax);
+            } else if (w->positioned) {
+                qemu_input_queue_rel(w->con, INPUT_AXIS_X, x - w->x);
+                qemu_input_queue_rel(w->con, INPUT_AXIS_Y, y - w->y);
+            }
+            w->x = x;
+            w->y = y;
+            w->positioned = true;
+            wv_buttons(w, LOWORD(e.wp));
+            break;
+        }
+        qemu_input_event_sync();
+    }
+    if (qatomic_xchg(&w->overflow, false)) {
+        /* Discard any remaining input after a possibly lost release. */
+        tail = qatomic_load_acquire(&w->tail);
+        qatomic_store_release(&w->head, tail);
+        wv_lift(w);
+    }
+}
+
+static void wv_post(WinVkWindow *w, HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    unsigned next = (w->tail + 1) % ARRAY_SIZE(w->fifo);
+
+    if (next == qatomic_load_acquire(&w->head)) {
+        qatomic_set(&w->overflow, true);
+    } else {
+        WinVkEvent *e = &w->fifo[w->tail];
+        *e = (WinVkEvent){ .msg = msg, .wp = wp, .lp = lp };
+        GetClientRect(hwnd, &e->client);
+        qatomic_store_release(&w->tail, next);
+    }
+    event_notifier_set(&w->notify);
+}
+
 static LRESULT CALLBACK wv_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+    WinVkWindow *w = (WinVkWindow *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+
+    if (!w && msg != WM_NCCREATE) {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
     switch (msg) {
+    case WM_NCCREATE:
+        w = ((CREATESTRUCTW *)lp)->lpCreateParams;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)w);
+        break;
     case WM_CLOSE:
         /* The next FLUSH retires the surface before replacing this HWND. */
         ShowWindow(hwnd, SW_HIDE);
@@ -76,26 +228,43 @@ static LRESULT CALLBACK wv_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_DESTROY:
         PostQuitMessage(0);
         return 0;
+    case WM_LBUTTONDOWN:
+    case WM_MBUTTONDOWN:
+    case WM_RBUTTONDOWN:
+        SetCapture(hwnd);
+        wv_post(w, hwnd, msg, wp, lp);
+        return 0;
+    case WM_LBUTTONUP:
+    case WM_MBUTTONUP:
+    case WM_RBUTTONUP:
+        wv_post(w, hwnd, msg, wp, lp);
+        if (!(wp & (MK_LBUTTON | MK_MBUTTON | MK_RBUTTON))) {
+            ReleaseCapture();
+        }
+        return 0;
+    case WM_CAPTURECHANGED:
+    case WM_KILLFOCUS:
+        wv_post(w, hwnd, msg, 0, 0);
+        return 0;
+    case WM_SYSKEYDOWN:
+    case WM_SYSKEYUP:
+        if (wp == VK_F4) {
+            break; /* retain host Alt+F4 */
+        }
+        /* fall through */
+    case WM_KEYDOWN:
+    case WM_KEYUP:
+    case WM_MOUSEMOVE:
+    case WM_MOUSEWHEEL:
+        wv_post(w, hwnd, msg, wp, lp);
+        return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-/* The creator may give up while CreateWindowExW is still running. */
-typedef struct WinVkStartup {
-    HANDLE ready;
-    HWND hwnd;
-    LONG complete;
-} WinVkStartup;
-
-static void wv_release_start(WinVkStartup *start)
-{
-    CloseHandle(start->ready);
-    g_free(start);
-}
-
 static DWORD WINAPI wv_pump(void *opaque)
 {
-    WinVkStartup *start = opaque;
+    WinVkWindow *w = opaque;
     WNDCLASSW wc = {
         .lpfnWndProc = wv_proc, .hInstance = GetModuleHandleW(NULL),
         .hCursor = LoadCursor(NULL, IDC_ARROW),
@@ -103,36 +272,27 @@ static DWORD WINAPI wv_pump(void *opaque)
     };
     MSG msg;
     HWND hwnd = NULL;
-    HANDLE signal_ready = NULL;
 
-    DuplicateHandle(GetCurrentProcess(), start->ready, GetCurrentProcess(),
-                    &signal_ready, EVENT_MODIFY_STATE, FALSE, 0);
     if (RegisterClassW(&wc) || GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
         hwnd = CreateWindowExW(0, wc.lpszClassName, L"WINQ Vulkan",
                                WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT,
                                CW_USEDEFAULT, 960, 640, NULL, NULL, wc.hInstance,
-                               NULL);
+                               w);
     }
-    start->hwnd = hwnd;
-    if (InterlockedExchange(&start->complete, 1)) {
-        /* Caller timed out and transferred ownership to this thread. */
+    w->hwnd = hwnd;
+    if (InterlockedExchange(&w->complete, 1)) {
+        /* Creator timed out before this window became ready. */
         if (hwnd) {
             DestroyWindow(hwnd);
         }
-        wv_release_start(start);
-        if (signal_ready) {
-            CloseHandle(signal_ready);
+    } else {
+        SetEvent(w->ready);
+        while (hwnd && GetMessageW(&msg, NULL, 0, 0) > 0) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
         }
-        return 0;
     }
-    if (signal_ready) {
-        SetEvent(signal_ready);
-        CloseHandle(signal_ready);
-    }
-    while (hwnd && GetMessageW(&msg, NULL, 0, 0) > 0) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
+    wv_unref_window(w);
     return 0;
 }
 
@@ -147,6 +307,14 @@ static void wv_drop_swap(WinVk *s)
 
 static void wv_drop_window(WinVk *s)
 {
+    if (s->window) {
+        event_notifier_set_handler(&s->window->notify, NULL);
+        wv_lift(s->window);
+        qkbd_state_free(s->window->kbd);
+        s->window->kbd = NULL;
+        s->window->con = NULL;
+        g_clear_pointer(&s->window, wv_unref_window);
+    }
     wv_drop_swap(s);
     if (s->surface) {
         s->DestroySurfaceKHR(s->instance, s->surface, NULL);
@@ -165,6 +333,15 @@ static void wv_drop_window(WinVk *s)
     }
 }
 
+static void wv_detach(VirtIOGPU *g, uint32_t scanout_id)
+{
+    WinVk *s = VIRTIO_GPU_GL(g)->win_vk;
+
+    if (!scanout_id && s && s->window) {
+        wv_drop_window(s);
+    }
+}
+
 static bool wv_window(WinVk *s)
 {
     VkBool32 present;
@@ -172,24 +349,29 @@ static bool wv_window(WinVk *s)
     uint32_t n = ARRAY_SIZE(formats);
     VkFormatProperties features;
 
-    WinVkStartup *start = g_new0(WinVkStartup, 1);
+    WinVkWindow *w = g_new0(WinVkWindow, 1);
 
-    start->ready = CreateEventW(NULL, FALSE, FALSE, NULL);
-    if (!start->ready) {
-        g_free(start);
+    w->ready = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!w->ready) {
+        g_free(w);
         return false;
     }
-    s->thread = CreateThread(NULL, 0, wv_pump, start, 0, NULL);
+    w->refs = 2; /* one for QEMU, one for wv_pump */
+    w->con = s->con;
+    w->kbd = qkbd_state_init(w->con);
+    event_notifier_init(&w->notify, 0);
+    event_notifier_set_handler(&w->notify, wv_drain);
+    s->window = w;
+    s->thread = CreateThread(NULL, 0, wv_pump, w, 0, NULL);
     if (!s->thread) {
-        wv_release_start(start);
+        wv_unref_window(w);
         return false;
     }
-    WaitForSingleObject(start->ready, 5000);
-    if (!InterlockedExchange(&start->complete, 1)) {
+    WaitForSingleObject(w->ready, 5000);
+    if (!InterlockedExchange(&w->complete, 1)) {
         return false;
     }
-    s->hwnd = start->hwnd;
-    wv_release_start(start);
+    s->hwnd = w->hwnd;
     if (!s->hwnd) {
         return false;
     }
@@ -494,6 +676,7 @@ static bool wv_import(VirtIOGPU *g, struct virtio_gpu_virgl_resource *res,
                   size, type, fb->format, fb->stride, fb->offset);
     if (!s) {
         s = gl->win_vk = g_new0(WinVk, 1);
+        s->con = g->parent_obj.scanout[0].con;
         if (!wv_init(s, uuid, driver)) {
             goto out;
         }
