@@ -1838,6 +1838,14 @@ static void virtio_gpu_reset_bh(void *opaque)
     }
 
     for (i = 0; i < g->parent_obj.conf.max_outputs; i++) {
+#ifdef _WIN32
+        /* Keep SDL and WGL reset on the display thread. The caller may
+         * resume on a vCPU after the bottom half completes. */
+        if (virtio_gpu_virgl_enabled(g->parent_obj.conf)) {
+            virtio_gpu_disable_scanout(g, i);
+            continue;
+        }
+#endif
         qemu_console_set_surface(g->parent_obj.scanout[i].con, NULL);
     }
 
