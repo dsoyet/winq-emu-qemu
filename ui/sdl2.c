@@ -124,7 +124,10 @@ void sdl2_window_create(struct sdl2_console *scon)
         SDL_GL_SetSwapInterval(0);
 
 #ifdef CONFIG_OPENGL
-        qemu_egl_display = eglGetCurrentDisplay();
+        /* Windows SDL can use WGL without an EGL implementation. */
+        if (epoxy_has_egl()) {
+            qemu_egl_display = eglGetCurrentDisplay();
+        }
 #endif
     } else {
         /* The SDL renderer is only used by sdl2-2D, when OpenGL is disabled */
@@ -296,7 +299,15 @@ static void absolute_mouse_grab(struct sdl2_console *scon)
     }
 }
 
+/* SDL mouse calls from an I/O thread can deadlock on Windows. */
+static bool mouse_mode_pending;
+
 static void sdl_mouse_mode_change(Notifier *notify, void *data)
+{
+    qatomic_set(&mouse_mode_pending, true);
+}
+
+static void sdl_apply_mouse_mode(void)
 {
     if (qemu_input_is_absolute(sdl2_console[0].dcl.con)) {
         if (!absolute_enabled) {
@@ -667,6 +678,10 @@ void sdl2_poll_events(struct sdl2_console *scon)
     SDL_Event ev1, *ev = &ev1;
     bool allow_close = true;
     int idle = 1;
+
+    if (qatomic_xchg(&mouse_mode_pending, false)) {
+        sdl_apply_mouse_mode();
+    }
 
     if (scon->last_vm_running != runstate_is_running()) {
         scon->last_vm_running = runstate_is_running();
