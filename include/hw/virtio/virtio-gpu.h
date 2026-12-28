@@ -255,6 +255,9 @@ struct VirtIOGPUGL {
     struct VirtIOGPU parent_obj;
 
     RenderState renderer_state;
+#ifdef _WIN32
+    struct WinVk *win_vk;
+#endif
 
     QEMUTimer *fence_poll;
     QEMUTimer *print_stats;
@@ -412,6 +415,9 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
                                   struct virtio_gpu_ctrl_command *cmd);
 void virtio_gpu_virgl_fence_poll(VirtIOGPU *g);
 void virtio_gpu_virgl_reset_scanout(VirtIOGPU *g);
+#ifdef _WIN32
+void virtio_gpu_virgl_release_native(VirtIOGPU *g);
+#endif
 GArray *virtio_gpu_virgl_get_capsets(VirtIOGPU *g);
 void virtio_gpu_virgl_reset_async_fences(VirtIOGPU *g);
 void virtio_gpu_virgl_resource_destroy(VirtIOGPU *g,
