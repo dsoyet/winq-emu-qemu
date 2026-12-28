@@ -1071,6 +1071,24 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
         virgl_cmd_context_create(g, cmd);
         break;
     case VIRTIO_GPU_CMD_CTX_DESTROY:
+#ifdef _WIN32
+        /*
+         * WGL polls context fences. Destroying the renderer context drops
+         * its callbacks. Leave an unfenced destroy on the command queue
+         * until the next fence poll retires this context's ring work.
+         */
+        if (!qemu_egl_display &&
+            !(cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_FENCE)) {
+            struct virtio_gpu_ctrl_command *pending;
+
+            QTAILQ_FOREACH(pending, &g->fenceq, next) {
+                if ((pending->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX) &&
+                    pending->cmd_hdr.ctx_id == cmd->cmd_hdr.ctx_id) {
+                    return;
+                }
+            }
+        }
+#endif
         virgl_cmd_context_destroy(g, cmd);
         break;
     case VIRTIO_GPU_CMD_RESOURCE_CREATE_2D:
