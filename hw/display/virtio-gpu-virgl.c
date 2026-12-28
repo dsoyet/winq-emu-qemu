@@ -60,7 +60,112 @@ struct virtio_gpu_virgl_resource {
     struct virtio_gpu_simple_resource base;
     MemoryRegion *mr;
     void *map_fixed;
+#ifdef CONFIG_WIN32
+    GLuint memory, unpack, texture;
+    GLenum format;
+    uint32_t width, height;
+#endif
 };
+
+#ifdef CONFIG_WIN32
+/* The matching WINQ renderer keeps NT handles in a process-local table. */
+extern HANDLE os_get_win32_handle_from_fd(int fd);
+extern unsigned os_win32_memory_type_bits(int fd);
+
+static void winq_release_scanout(struct virtio_gpu_virgl_resource *res)
+{
+    if (res->texture) {
+        glDeleteTextures(1, &res->texture);
+    }
+    if (res->unpack) {
+        glDeleteBuffers(1, &res->unpack);
+    }
+    if (res->memory) {
+        glDeleteMemoryObjectsEXT(1, &res->memory);
+    }
+    res->texture = res->unpack = res->memory = 0;
+}
+
+static bool winq_scanout(struct virtio_gpu_virgl_resource *res,
+                         struct virtio_gpu_framebuffer *fb, uint32_t format)
+{
+    int fd = res->base.dmabuf_fd;
+    GLint dedicated = GL_TRUE;
+    GLenum error;
+
+    if (!os_win32_memory_type_bits(fd) || fb->bytes_pp != 4 ||
+        fb->stride % 4 || fb->stride / 4 < fb->width ||
+        !epoxy_has_gl_extension("GL_EXT_memory_object_win32") ||
+        !epoxy_has_gl_extension("GL_ARB_direct_state_access")) {
+        return false;
+    }
+    switch (format) {
+    case VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM:
+    case VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM:
+        res->format = GL_BGRA;
+        break;
+    case VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM:
+    case VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM:
+        res->format = GL_RGBA;
+        break;
+    default:
+        return false;
+    }
+    if (res->texture && (fb->width != res->width || fb->height != res->height)) {
+        winq_release_scanout(res);
+    }
+    if (!res->texture) {
+        HANDLE handle = os_get_win32_handle_from_fd(fd);
+        res->width = fb->width;
+        res->height = fb->height;
+        glCreateMemoryObjectsEXT(1, &res->memory);
+        glMemoryObjectParameterivEXT(res->memory, GL_DEDICATED_MEMORY_OBJECT_EXT,
+                                     &dedicated);
+        glImportMemoryWin32HandleEXT(res->memory, res->base.blob_size,
+                                     GL_HANDLE_TYPE_OPAQUE_WIN32_EXT, handle);
+        glCreateBuffers(1, &res->unpack);
+        glNamedBufferStorageMemEXT(res->unpack, res->base.blob_size, res->memory, 0);
+        glCreateTextures(GL_TEXTURE_2D, 1, &res->texture);
+        glTextureStorage2D(res->texture, 1, GL_RGBA8, res->width, res->height);
+        error = glGetError();
+        if (error != GL_NO_ERROR) {
+            error_report("Win32 scanout import GL error %#x", error);
+            winq_release_scanout(res);
+            return false;
+        }
+        glFlush();
+    }
+    return true;
+}
+
+static bool winq_upload(struct virtio_gpu_virgl_resource *res,
+                        struct virtio_gpu_scanout *scanout)
+{
+    GLint buffer, row, alignment;
+    GLenum error;
+
+    glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &buffer);
+    glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row);
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, res->unpack);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, scanout->fb.stride / 4);
+    glTextureSubImage2D(res->texture, 0, scanout->x, scanout->y,
+                        scanout->width, scanout->height, res->format,
+                        GL_UNSIGNED_BYTE, (void *)(uintptr_t)scanout->fb.offset);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, row);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, alignment);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, buffer);
+    /* SDL consumes the shared texture from a separate GL context. */
+    glFinish();
+    error = glGetError();
+    if (error != GL_NO_ERROR) {
+        error_report("Win32 scanout upload GL error %#x", error);
+        return false;
+    }
+    return true;
+}
+#endif
 
 static struct virtio_gpu_virgl_resource *
 virtio_gpu_virgl_find_resource(VirtIOGPU *g, uint32_t resource_id)
@@ -442,6 +547,9 @@ virtio_gpu_virgl_resource_unref(VirtIOGPU *g,
     if (res_iovs != NULL && num_iovs != 0) {
         virtio_gpu_cleanup_mapping_iov(g, res_iovs, num_iovs);
     }
+#ifdef CONFIG_WIN32
+    winq_release_scanout(res);
+#endif
     virgl_renderer_resource_unref(res->base.resource_id);
 
     QTAILQ_REMOVE(&g->reslist, &res->base, next);
@@ -551,6 +659,14 @@ static void virgl_cmd_resource_flush(VirtIOGPU *g,
         if (g->parent_obj.scanout[i].resource_id != rf.resource_id) {
             continue;
         }
+#ifdef CONFIG_WIN32
+        struct virtio_gpu_virgl_resource *res =
+            virtio_gpu_virgl_find_resource(g, rf.resource_id);
+        if (res && res->texture && !winq_upload(res, &g->parent_obj.scanout[i])) {
+            cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
+            return;
+        }
+#endif
         virtio_gpu_rect_update(g, i, rf.r.x, rf.r.y, rf.r.width, rf.r.height);
     }
 }
@@ -1026,6 +1142,17 @@ static void virgl_cmd_set_scanout_blob(VirtIOGPU *g,
     }
 
     g->parent_obj.enable = 1;
+#ifdef CONFIG_WIN32
+    QemuConsole *con = g->parent_obj.scanout[ss.scanout_id].con;
+    if (!winq_scanout(res, &fb, ss.format)) {
+        error_report("Unsupported Win32 scanout format %u stride %u", ss.format, fb.stride);
+        cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
+        return;
+    }
+    qemu_console_resize(con, ss.r.width, ss.r.height);
+    dpy_gl_scanout_texture(con, res->texture, false, fb.width, fb.height,
+                           ss.r.x, ss.r.y, ss.r.width, ss.r.height, NULL);
+#else
     if (virtio_gpu_update_dmabuf(g, ss.scanout_id, &res->base, &fb, &ss.r)) {
         qemu_log_mask(LOG_GUEST_ERROR, "%s: failed to update dmabuf\n",
                       __func__);
@@ -1033,6 +1160,7 @@ static void virgl_cmd_set_scanout_blob(VirtIOGPU *g,
         return;
     }
 
+#endif
     virtio_gpu_update_scanout(g, ss.scanout_id, &res->base, &fb, &ss.r);
 }
 #endif
