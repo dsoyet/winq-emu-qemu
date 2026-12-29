@@ -1440,6 +1440,8 @@
 #
 # @gtk: The GTK user interface.
 #
+# @win32-vulkan: Native Win32 Vulkan display (since 11.2).
+#
 # @sdl: The SDL user interface.
 #
 # @egl-headless: No user interface, offload GL operations to a local
@@ -1468,6 +1470,7 @@
     { 'name': 'default' },
     { 'name': 'none' },
     { 'name': 'gtk', 'if': 'CONFIG_GTK' },
+    { 'name': 'win32-vulkan', 'if': 'CONFIG_WIN32_VULKAN' },
     { 'name': 'sdl', 'if': 'CONFIG_SDL' },
     { 'name': 'egl-headless', 'if': 'CONFIG_OPENGL' },
     { 'name': 'curses', 'if': 'CONFIG_CURSES' },

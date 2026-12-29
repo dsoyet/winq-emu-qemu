@@ -3497,6 +3497,9 @@ endif
 # Generated sources #
 #####################
 
+win32_vulkan = host_os == 'windows' and opengl.found() and pixman.found() and cc.has_header('vulkan/vulkan.h')
+config_host_data.set('CONFIG_WIN32_VULKAN', win32_vulkan)
+
 config_host_h = configure_file(output: 'config-host.h', configuration: config_host_data)
 genh += config_host_h
 

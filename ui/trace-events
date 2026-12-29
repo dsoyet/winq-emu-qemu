@@ -212,3 +212,8 @@ dbus_can_share_map(bool share) "can_share_map: %d"
 
 # egl-helpers.c
 egl_init_d3d11_device(void *p) "d3d device: %p"
+
+# win32-vulkan.c
+win32_vk_frame(const char *source, int64_t end, int64_t prepare, int64_t submit, int64_t present, int64_t wait, int status) "%s end_us=%"PRId64" prepare=%"PRId64" submit=%"PRId64" present=%"PRId64" wait=%"PRId64" status=%d"
+win32_vk_buffer(const char *action, void *buffer, unsigned refs) "%s %p refs=%u"
+win32_vk_context(const char *action, void *context) "%s %p"

@@ -44,11 +44,8 @@
 #define VIRGL_HAS_MAP_FIXED \
     (VIRGL_CHECK_VERSION(1, 3, 0) && !IS_ENABLED(CONFIG_WIN32))
 
-#if defined(_WIN32) && __has_include(<vulkan/vulkan.h>)
-#define WINQ_VULKAN
-#define VK_NO_PROTOTYPES
-#define VK_USE_PLATFORM_WIN32_KHR
-#include <vulkan/vulkan.h>
+#ifdef CONFIG_WIN32_VULKAN
+#include "ui/win32-vulkan.h"
 #endif
 
 struct virtio_gpu_virgl_resource {
@@ -60,14 +57,63 @@ struct virtio_gpu_virgl_resource {
     uint64_t allocation;
     uint32_t width, height;
 #endif
-#ifdef WINQ_VULKAN
-    VkBuffer vk_buffer;
-    VkDeviceMemory vk_memory;
+#ifdef CONFIG_WIN32_VULKAN
+    WinVkBuffer *vk_buffer;
 #endif
 };
 
-#ifdef WINQ_VULKAN
-#include "virtio-gpu-win32-vk.c.inc"
+#ifdef CONFIG_WIN32_VULKAN
+static bool wv_import(VirtIOGPU *g, struct virtio_gpu_virgl_resource *res,
+                      const struct virtio_gpu_framebuffer *fb)
+{
+    typedef int (*ExportMemory)(uint32_t, void **, uint8_t *, uint8_t *,
+                                uint64_t *, uint32_t *);
+    HMODULE dll = GetModuleHandleW(L"libvirglrenderer-1.dll");
+    ExportMemory export_memory = dll ? (ExportMemory)(void *)GetProcAddress(
+        dll, "virgl_renderer_export_win32_memory") : NULL;
+    VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
+    uint8_t uuid[16], driver[16];
+    uint32_t type;
+    uint64_t size;
+    HANDLE handle;
+    bool ok;
+    uint64_t end;
+
+    if (fb->stride % 4 || fb->offset % 4 || !fb->width || !fb->height ||
+        fb->stride / 4 < fb->width || PIXMAN_FORMAT_BPP(fb->format) != 32) {
+        return false;
+    }
+    end = fb->offset + (uint64_t)fb->stride * (fb->height - 1) + fb->width * 4ULL;
+    if (res->vk_buffer) {
+        return end <= res->allocation;
+    }
+    if (!export_memory ||
+        export_memory(res->base.resource_id, &handle, uuid, driver, &size, &type)) {
+        error_report("winq-vk: no external allocation for blob %u",
+                     res->base.resource_id);
+        return false;
+    }
+    qemu_log_mask(LOG_GUEST_ERROR, "winq-vk: blob=%u size=%" PRIu64
+                  " type=%u format=%x stride=%u offset=%u\n", res->base.resource_id,
+                  size, type, fb->format, fb->stride, fb->offset);
+    res->allocation = size;
+    ok = end <= size && win_vk_import(&gl->win_vk, g->parent_obj.scanout[0].con,
+                                      &res->vk_buffer, handle, uuid, driver, size, type);
+    CloseHandle(handle);
+    return ok;
+}
+
+static void wv_release(VirtIOGPU *g, struct virtio_gpu_virgl_resource *res)
+{
+    win_vk_release(&VIRTIO_GPU_GL(g)->win_vk, &res->vk_buffer);
+}
+
+static void wv_detach(VirtIOGPU *g, unsigned int id)
+{
+    if (!id) {
+        win_vk_detach(VIRTIO_GPU_GL(g)->win_vk);
+    }
+}
 #endif
 
 static struct virtio_gpu_virgl_resource *
@@ -581,13 +627,13 @@ virtio_gpu_virgl_resource_unref(VirtIOGPU *g,
     }
 #endif
 
-#ifdef WINQ_VULKAN
+#ifdef CONFIG_WIN32_VULKAN
     if (g->parent_obj.scanout[0].resource_id == res->base.resource_id) {
         wv_detach(g, 0);
     }
 #endif
     virtio_gpu_disable_scanout_for_resource(g, res->base.resource_id);
-#ifdef WINQ_VULKAN
+#ifdef CONFIG_WIN32_VULKAN
     wv_release(g, res);
 #endif
 
@@ -718,16 +764,18 @@ static void virgl_cmd_resource_flush(VirtIOGPU *g,
             return;
         }
 #endif
-#ifdef WINQ_VULKAN
+#ifdef CONFIG_WIN32_VULKAN
         if (i == 0 && VIRTIO_GPU_GL(g)->win_vk) {
             struct virtio_gpu_virgl_resource *blob =
                 virtio_gpu_virgl_find_resource(g, rf.resource_id);
             WinVk *s = VIRTIO_GPU_GL(g)->win_vk;
 
             if (blob && blob->vk_buffer) {
-                if (!wv_frame(s, blob->vk_buffer, &g->parent_obj.scanout[i])) {
+                const struct virtio_gpu_framebuffer *fb = &g->parent_obj.scanout[i].fb;
+                WinVkFrame frame = { fb->format, fb->width, fb->height,
+                                     fb->stride, fb->offset };
+                if (!win_vk_present(s, blob->vk_buffer, &frame)) {
                     error_report("winq-vk: failed FLUSH for blob %u", rf.resource_id);
-                    wv_drop_window(s);
                     cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
                     return;
                 }
@@ -760,7 +808,7 @@ static void virgl_cmd_set_scanout(VirtIOGPU *g,
     g->parent_obj.enable = 1;
 
     if (!ss.resource_id) {
-#ifdef WINQ_VULKAN
+#ifdef CONFIG_WIN32_VULKAN
         wv_detach(g, ss.scanout_id);
 #endif
         virtio_gpu_disable_scanout(g, ss.scanout_id);
@@ -791,7 +839,7 @@ static void virgl_cmd_set_scanout(VirtIOGPU *g,
         return;
     }
 
-#ifdef WINQ_VULKAN
+#ifdef CONFIG_WIN32_VULKAN
     wv_detach(g, ss.scanout_id);
 #endif
     virtio_gpu_release_scanout_dmabuf(g, ss.scanout_id);
@@ -1195,7 +1243,7 @@ static void virgl_cmd_set_scanout_blob(VirtIOGPU *g,
     }
 
     if (ss.resource_id == 0) {
-#ifdef WINQ_VULKAN
+#ifdef CONFIG_WIN32_VULKAN
         wv_detach(g, ss.scanout_id);
 #endif
         virtio_gpu_disable_scanout(g, ss.scanout_id);
@@ -1229,7 +1277,11 @@ static void virgl_cmd_set_scanout_blob(VirtIOGPU *g,
 
     g->parent_obj.enable = 1;
 #ifdef _WIN32
-    if (getenv("WINQ_BLOB_GL")) {
+    if (getenv("WINQ_BLOB_GL")
+#ifdef CONFIG_WIN32_VULKAN
+        && !win_vk_enabled(g->parent_obj.scanout[0].con)
+#endif
+        ) {
         QemuConsole *con = g->parent_obj.scanout[ss.scanout_id].con;
         fb.width = ss.r.width;
         fb.height = ss.r.height;
@@ -1245,8 +1297,9 @@ static void virgl_cmd_set_scanout_blob(VirtIOGPU *g,
         return;
     }
 #endif
-#ifdef WINQ_VULKAN
-    if (getenv("WINQ_BLOB_VK")) {
+#ifdef CONFIG_WIN32_VULKAN
+    if (win_vk_enabled(g->parent_obj.scanout[0].con) ||
+        getenv("WINQ_BLOB_VK")) {
         fb.width = ss.r.width;
         fb.height = ss.r.height;
         if (ss.scanout_id || !wv_import(g, res, &fb)) {
@@ -1668,7 +1721,7 @@ void virtio_gpu_virgl_fence_poll(VirtIOGPU *g)
 #ifdef _WIN32
 void virtio_gpu_virgl_release_native(VirtIOGPU *g)
 {
-#ifdef WINQ_VULKAN
+#ifdef CONFIG_WIN32_VULKAN
     struct virtio_gpu_simple_resource *res;
 
     if (VIRTIO_GPU_GL(g)->win_vk) {

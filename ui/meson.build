@@ -101,6 +101,9 @@ if curses.found()
 endif
 
 system_ss.add(opengl)
+if win32_vulkan
+  system_ss.add(files('win32-vulkan.c'), cc.find_library('gdi32'))
+endif
 if opengl.found()
   opengl_ss = ss.source_set()
   opengl_ss.add(gbm, pixman)
