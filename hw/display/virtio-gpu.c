@@ -1266,11 +1266,15 @@ void virtio_gpu_process_cmdq(VirtIOGPU *g)
             break;
         }
 
-        /* process command */
+        cmd->suspended = false;
         vgc->process_cmd(g, cmd);
 
-        /* command suspended */
-        if (!cmd->finished && !(cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_FENCE)) {
+        /*
+         * An asynchronous blob unmap has not submitted its fence yet.
+         * Keep it on cmdq until the region finalizer resumes processing.
+         */
+        if (cmd->suspended ||
+            (!cmd->finished && !(cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_FENCE))) {
             trace_virtio_gpu_cmd_suspended(cmd->cmd_hdr.type);
             break;
         }
