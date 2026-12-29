@@ -24,6 +24,9 @@
 #include "hw/virtio/virtio-gpu-pixman.h"
 #include "hw/core/qdev-properties.h"
 
+#ifdef CONFIG_WIN32_VULKAN
+#include "ui/win32-vulkan.h"
+#endif
 #include <virglrenderer.h>
 
 static void virtio_gpu_gl_update_cursor_data(VirtIOGPU *g,
@@ -173,12 +176,17 @@ static const Property virtio_gpu_gl_properties[] = {
                     VIRTIO_GPU_FLAG_DRM_ENABLED, false),
 };
 
-static void virtio_gpu_gl_device_unrealize(DeviceState *qdev)
+void virtio_gpu_gl_cleanup(void *opaque)
 {
-    VirtIOGPU *g = VIRTIO_GPU(qdev);
-    VirtIOGPUGL *gl = VIRTIO_GPU_GL(qdev);
+    VirtIOGPU *g = opaque;
+    VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
 
     if (gl->renderer_state >= RS_INITED) {
+        /* Stop asynchronous fence producers before deleting their BHs. */
+#ifdef _WIN32
+        virtio_gpu_virgl_release_native(g);
+#endif
+        virgl_renderer_cleanup(NULL);
 #if VIRGL_VERSION_MAJOR >= 1
         qemu_bh_delete(gl->cmdq_resume_bh);
 
@@ -191,14 +199,19 @@ static void virtio_gpu_gl_device_unrealize(DeviceState *qdev)
             timer_free(gl->print_stats);
         }
         timer_free(gl->fence_poll);
-#ifdef _WIN32
-        virtio_gpu_virgl_release_native(g);
-#endif
-        virgl_renderer_cleanup(NULL);
     }
 
     gl->renderer_state = RS_START;
+}
 
+static void virtio_gpu_gl_device_unrealize(DeviceState *qdev)
+{
+    VirtIOGPU *g = VIRTIO_GPU(qdev);
+
+#ifdef CONFIG_WIN32_VULKAN
+    win_vk_set_cleanup(g->parent_obj.scanout[0].con, NULL, NULL);
+#endif
+    virtio_gpu_gl_cleanup(g);
     g_array_unref(g->capset_ids);
 
     /*

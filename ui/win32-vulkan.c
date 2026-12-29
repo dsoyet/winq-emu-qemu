@@ -88,6 +88,8 @@ struct WinVk {
     VkFormat format;
     DisplayChangeListener dcl;
     DisplayGLCtx dgc;
+    void (*cleanup)(void *);
+    void *opaque;
     DisplaySurface *fb;
     HDC dc;
     HGLRC root;
@@ -494,6 +496,14 @@ bool win_vk_enabled(QemuConsole *con)
     return primary && primary->con == con;
 }
 
+void win_vk_set_cleanup(QemuConsole *con, void (*cleanup)(void *), void *opaque)
+{
+    if (win_vk_enabled(con)) {
+        primary->cleanup = cleanup;
+        primary->opaque = opaque;
+    }
+}
+
 void win_vk_detach(WinVk *s)
 {
     if (s && s == primary) {
@@ -833,9 +843,9 @@ static bool wv_bind(WinVk *s, WinVkBuffer *res,
     return true;
 }
 
-static VkFormat wv_format(const WinVkFrame *fb)
+static VkFormat wv_format(pixman_format_code_t format)
 {
-    switch (fb->format) {
+    switch (format) {
     case PIXMAN_a8r8g8b8:
     case PIXMAN_x8r8g8b8:
         return VK_FORMAT_B8G8R8A8_UNORM;
@@ -845,6 +855,22 @@ static VkFormat wv_format(const WinVkFrame *fb)
     default:
         return VK_FORMAT_UNDEFINED;
     }
+}
+
+bool win_vk_select(WinVk *s, pixman_format_code_t format)
+{
+    if (!wv_format(format) || s->failed) {
+        return false;
+    }
+    if (s == primary && s->tex) {
+        qemu_console_gl_scanout_disable(s->con);
+    }
+    return true;
+}
+
+bool win_vk_failed(QemuConsole *con)
+{
+    return win_vk_enabled(con) && primary->failed;
 }
 
 bool win_vk_import(WinVk **owner, QemuConsole *con, WinVkBuffer **buffer,
@@ -949,6 +975,38 @@ static void wv_barrier(WinVk *s, VkImage image, VkImageLayout from,
 static bool wv_blit_gl(WinVk *s);
 static void wv_gl_barrier(WinVk *s, bool acquire);
 
+/*
+ * A resize may race acquisition. Keep the next redraw pending and let a
+ * producer finish its transfer even when there is no drawable this frame.
+ */
+static bool wv_acquire(WinVk *s, uint32_t *index, VkImage *dst)
+{
+    VkResult status;
+
+    if (!wv_swap(s)) {
+        return false;
+    }
+    if (!s->swap) {
+        return true;
+    }
+    WV_CHECK(s->ResetFences(s->dev, 1, &s->acquired));
+    status = s->AcquireNextImageKHR(s->dev, s->swap, 1000000000ULL,
+                                    NULL, s->acquired, index);
+    if (status == VK_ERROR_OUT_OF_DATE_KHR || status == VK_TIMEOUT) {
+        if (status == VK_ERROR_OUT_OF_DATE_KHR) {
+            wv_drop_swap(s);
+        }
+        InterlockedExchange(&s->window->redraw, 1);
+        return true;
+    }
+    if (status != VK_SUBOPTIMAL_KHR) {
+        WV_CHECK(status);
+    }
+    WV_CHECK(s->WaitForFences(s->dev, 1, &s->acquired, VK_TRUE, UINT64_MAX));
+    *dst = s->images[*index];
+    return true;
+}
+
 static bool wv_frame(WinVk *s, VkBuffer buffer,
                      const WinVkFrame *out)
 {
@@ -959,42 +1017,33 @@ static bool wv_frame(WinVk *s, VkBuffer buffer,
         .dstQueueFamilyIndex = s->family,
     };
     VkImageSubresourceLayers layer = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-    uint32_t i;
-    VkResult status;
-    VkImage dst;
+    uint32_t i = 0;
+    VkResult status = VK_SUCCESS;
+    VkImage dst = NULL;
+    bool gl = !buffer && out;
+    bool blob = buffer && buffer != s->upload.vk_buffer;
     int64_t start = g_get_monotonic_time(), submit, present, wait, end;
 
-    if (!wv_swap(s)) {
+    if (!wv_acquire(s, &i, &dst)) {
         return false;
     }
-    if (!s->swap) {
-        return true; /* minimized */
+    if (!dst && !blob) {
+        return true;
     }
-    if (buffer && !wv_staging(s, wv_format(out), out->width, out->height)) {
+    if (buffer && !wv_staging(s, wv_format(out->format),
+                              out->width, out->height)) {
         return false;
     }
     WV_CHECK(s->ResetCommandPool(s->dev, s->pool, 0));
-    WV_CHECK(s->ResetFences(s->dev, 1, &s->acquired));
-    status = s->AcquireNextImageKHR(s->dev, s->swap, 1000000000ULL,
-                                    NULL, s->acquired, &i);
-    if (status == VK_ERROR_OUT_OF_DATE_KHR) {
-        wv_drop_swap(s);
-        return true;
-    }
-    if (status != VK_SUBOPTIMAL_KHR) {
-        WV_CHECK(status);
-    }
-    dst = s->images[i];
-    WV_CHECK(s->WaitForFences(s->dev, 1, &s->acquired, VK_TRUE, UINT64_MAX));
     WV_CHECK(s->BeginCommandBuffer(s->cmd, &(VkCommandBufferBeginInfo) {
         WV_TYPE(COMMAND_BUFFER_BEGIN_INFO),
     }));
-    if (!buffer) {
+    if (gl) {
         if (!wv_blit_gl(s)) {
             return false;
         }
-    } else {
-        if (buffer != s->upload.vk_buffer) {
+    } else if (buffer) {
+        if (blob) {
             s->CmdPipelineBarrier(s->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                                   VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
                                   0, NULL, 1, &owner, 0, NULL);
@@ -1007,7 +1056,7 @@ static bool wv_frame(WinVk *s, VkBuffer buffer,
                 .bufferOffset = out->offset, .bufferRowLength = out->stride / 4,
                 .imageSubresource = layer, .imageExtent = { s->width, s->height, 1 },
             });
-        if (buffer != s->upload.vk_buffer) {
+        if (blob) {
             owner.srcQueueFamilyIndex = s->family;
             owner.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
             owner.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
@@ -1020,18 +1069,24 @@ static bool wv_frame(WinVk *s, VkBuffer buffer,
                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
                    VK_ACCESS_TRANSFER_READ_BIT);
     }
-    wv_barrier(s, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-               0, VK_ACCESS_TRANSFER_WRITE_BIT);
-    s->CmdBlitImage(s->cmd, buffer ? s->staging : s->shared, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
-        &(VkImageBlit) {
-            .srcSubresource = layer, .dstSubresource = layer,
-            .srcOffsets[1] = { out->width, out->height, 1 },
-            .dstOffsets[1] = { s->extent.width, s->extent.height, 1 },
-        }, VK_FILTER_NEAREST);
-    wv_barrier(s, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-               VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_WRITE_BIT, 0);
-    if (!buffer) {
+    if (dst) {
+        wv_barrier(s, dst, VK_IMAGE_LAYOUT_UNDEFINED,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                   VK_ACCESS_TRANSFER_WRITE_BIT);
+        s->CmdBlitImage(s->cmd, gl ? s->shared : s->staging,
+                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+            &(VkImageBlit) {
+                .srcSubresource = layer, .dstSubresource = layer,
+                .srcOffsets[1] = { gl ? out->width : s->width,
+                                   gl ? out->height : s->height, 1 },
+                .dstOffsets[1] = { s->extent.width, s->extent.height, 1 },
+            }, VK_FILTER_NEAREST);
+        wv_barrier(s, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                   VK_ACCESS_TRANSFER_WRITE_BIT, 0);
+    }
+    if (gl) {
         wv_gl_barrier(s, false);
     }
     WV_CHECK(s->EndCommandBuffer(s->cmd));
@@ -1039,26 +1094,30 @@ static bool wv_frame(WinVk *s, VkBuffer buffer,
     submit = g_get_monotonic_time();
     WV_CHECK(s->QueueSubmit(s->queue, 1, &(VkSubmitInfo) {
         WV_TYPE(SUBMIT_INFO), .commandBufferCount = 1, .pCommandBuffers = &s->cmd,
-        .waitSemaphoreCount = buffer ? 0 : 1, .pWaitSemaphores = &s->ready,
+        .waitSemaphoreCount = gl ? 1 : 0, .pWaitSemaphores = &s->ready,
         .pWaitDstStageMask = &(VkPipelineStageFlags){ VK_PIPELINE_STAGE_TRANSFER_BIT },
-        .signalSemaphoreCount = buffer ? 1 : 2,
-        .pSignalSemaphores = (VkSemaphore[]){ s->rendered[i], s->done },
+        .signalSemaphoreCount = dst ? (gl ? 2 : 1) : 0,
+        .pSignalSemaphores = dst ? (VkSemaphore[]){ s->rendered[i], s->done }
+                                 : NULL,
     }, s->submitted));
     present = g_get_monotonic_time();
-    status = s->QueuePresentKHR(s->queue, &(VkPresentInfoKHR) {
-        WV_TYPE(PRESENT_INFO_KHR), .swapchainCount = 1,
-        .waitSemaphoreCount = 1, .pWaitSemaphores = &s->rendered[i],
-        .pSwapchains = &s->swap, .pImageIndices = &i,
-    });
+    if (dst) {
+        status = s->QueuePresentKHR(s->queue, &(VkPresentInfoKHR) {
+            WV_TYPE(PRESENT_INFO_KHR), .swapchainCount = 1,
+            .waitSemaphoreCount = 1, .pWaitSemaphores = &s->rendered[i],
+            .pSwapchains = &s->swap, .pImageIndices = &i,
+        });
+    }
     wait = g_get_monotonic_time();
     /* Complete the buffer read before acknowledging FLUSH, even on resize. */
     WV_CHECK(s->WaitForFences(s->dev, 1, &s->submitted, VK_TRUE, UINT64_MAX));
     end = g_get_monotonic_time();
-    trace_win32_vk_frame(!buffer ? "gl" : buffer == s->upload.vk_buffer ?
-                         "surface" : "blob", end, submit - start,
+    trace_win32_vk_frame(!dst ? "cache" : !out ? "redraw" : gl ? "gl" :
+                         blob ? "blob" : "surface", end, submit - start,
                          present - submit, wait - present, end - wait, status);
     if (status == VK_ERROR_OUT_OF_DATE_KHR || status == VK_SUBOPTIMAL_KHR) {
         wv_drop_swap(s);
+        InterlockedExchange(&s->window->redraw, 1);
     } else {
         WV_CHECK(status);
     }
@@ -1070,7 +1129,7 @@ bool win_vk_present(WinVk *s, WinVkBuffer *buffer, const WinVkFrame *frame)
     uint64_t end = frame->offset + (uint64_t)frame->stride * (frame->height - 1)
                    + frame->width * 4ULL;
 
-    if (!wv_format(frame) || end > buffer->allocation || s->failed) {
+    if (!wv_format(frame->format) || end > buffer->allocation || s->failed) {
         return false;
     }
     s->blob = true;
@@ -1351,14 +1410,42 @@ static void wv_delete(DisplayGLCtx *ctx, QEMUGLContext gl)
     if (gl == wglGetCurrentContext()) {
         wglMakeCurrent(NULL, NULL);
     }
-    trace_win32_vk_context("delete", gl);
-    wglDeleteContext(gl);
+    if (wglDeleteContext(gl)) {
+        trace_win32_vk_context("delete", gl);
+    } else {
+        error_report("winq-vk: cannot delete WGL context %p", gl);
+    }
 }
 
 static int wv_current(DisplayGLCtx *ctx, QEMUGLContext gl)
 {
     WinVk *s = container_of(ctx, WinVk, dgc);
-    return wglMakeCurrent(gl ? s->dc : NULL, gl) ? 0 : -1;
+    HGLRC prev = wglGetCurrentContext();
+    GLsync written = NULL;
+
+    /*
+     * Link the virgl producer to context zero and the scanout reader. The
+     * imported Vulkan semaphores only protect the intermediate GL image.
+     */
+    if (prev && gl && prev != gl && prev != s->root &&
+        wglGetCurrentDC() == s->dc) {
+        written = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        if (!written) {
+            return -1;
+        }
+        glFlush();
+    }
+    if (!wglMakeCurrent(gl ? s->dc : NULL, gl)) {
+        if (written && wglGetCurrentContext() == prev) {
+            glDeleteSync(written);
+        }
+        return -1;
+    }
+    if (written) {
+        glWaitSync(written, 0, GL_TIMEOUT_IGNORED);
+        glDeleteSync(written);
+    }
+    return 0;
 }
 
 static bool wv_compatible(DisplayGLCtx *ctx, DisplayChangeListener *dcl)
@@ -1430,7 +1517,7 @@ static void wv_flush(DisplayChangeListener *dcl, uint32_t x, uint32_t y,
     }
     prev = wglGetCurrentContext();
     dc = wglGetCurrentDC();
-    if (!wglMakeCurrent(s->dc, s->root) || !wv_frame(s, NULL, &frame)) {
+    if (wv_current(&s->dgc, s->root) || !wv_frame(s, NULL, &frame)) {
         error_report("winq-vk: GL texture %u presentation failed", s->tex);
         s->failed = true;
     }
@@ -1442,7 +1529,17 @@ static void wv_refresh(DisplayChangeListener *dcl)
     WinVk *s = container_of(dcl, WinVk, dcl);
 
     qemu_console_hw_update(dcl->con);
-    if (s->failed || s->blob) {
+    if (s->failed) {
+        return;
+    }
+    if (s->blob) {
+        /*
+         * FLUSH already returned the buffer to the producer. Repaint only
+         * from our own transfer image, without touching the external slot.
+         */
+        if (InterlockedExchange(&s->window->redraw, 0)) {
+            s->failed = !wv_frame(s, NULL, NULL);
+        }
         return;
     }
     if (InterlockedExchange(&s->window->redraw, 0)) {
@@ -1524,9 +1621,18 @@ static void wv_start(DisplayState *ds, DisplayOptions *opts)
 static void wv_cleanup(void)
 {
     if (primary) {
+        /*
+         * QEMU can leave devices realized on process exit. Drain the producer
+         * while its WGL share group and console callbacks are still alive.
+         */
+        if (primary->cleanup) {
+            primary->cleanup(primary->opaque);
+        }
         qemu_console_unregister_listener(&primary->dcl);
-        /* Exit can precede device unrealize. Clear the owning slots so
-         * the later device cleanup cannot release an allocation twice. */
+        qemu_console_set_window_id(primary->con, 0);
+        if (primary->root) {
+            qemu_console_set_display_gl_ctx(primary->con, NULL);
+        }
         while (!QLIST_EMPTY(&primary->imports)) {
             WinVkBuffer *b = QLIST_FIRST(&primary->imports);
             win_vk_release(b->owner, b->slot);

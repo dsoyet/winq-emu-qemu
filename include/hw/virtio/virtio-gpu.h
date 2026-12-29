@@ -414,6 +414,7 @@ void virtio_gpu_disable_scanout_for_resource(VirtIOGPU *g,
 void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
                                   struct virtio_gpu_ctrl_command *cmd);
 void virtio_gpu_virgl_fence_poll(VirtIOGPU *g);
+void virtio_gpu_gl_cleanup(void *opaque);
 void virtio_gpu_virgl_reset_scanout(VirtIOGPU *g);
 #ifdef _WIN32
 void virtio_gpu_virgl_release_native(VirtIOGPU *g);

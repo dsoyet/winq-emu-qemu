@@ -784,6 +784,12 @@ static void virgl_cmd_resource_flush(VirtIOGPU *g,
         }
 #endif
         virtio_gpu_rect_update(g, i, rf.r.x, rf.r.y, rf.r.width, rf.r.height);
+#ifdef CONFIG_WIN32_VULKAN
+        if (win_vk_failed(g->parent_obj.scanout[i].con)) {
+            cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
+            return;
+        }
+#endif
     }
 }
 
@@ -1302,7 +1308,8 @@ static void virgl_cmd_set_scanout_blob(VirtIOGPU *g,
         getenv("WINQ_BLOB_VK")) {
         fb.width = ss.r.width;
         fb.height = ss.r.height;
-        if (ss.scanout_id || !wv_import(g, res, &fb)) {
+        if (ss.scanout_id || !wv_import(g, res, &fb) ||
+            !win_vk_select(VIRTIO_GPU_GL(g)->win_vk, fb.format)) {
             error_report("winq-vk: invalid scanout %u blob %u", ss.scanout_id,
                          ss.resource_id);
             cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
@@ -1841,6 +1848,9 @@ static int virtio_gpu_virgl_init(VirtIOGPU *g)
         return ret;
     }
 
+#ifdef CONFIG_WIN32_VULKAN
+    win_vk_set_cleanup(g->parent_obj.scanout[0].con, virtio_gpu_gl_cleanup, g);
+#endif
     gl->fence_poll = timer_new_ms(QEMU_CLOCK_VIRTUAL,
                                   virtio_gpu_fence_poll, g);
 

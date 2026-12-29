@@ -11,6 +11,10 @@ typedef struct WinVkFrame {
 } WinVkFrame;
 
 bool win_vk_enabled(QemuConsole *con);
+bool win_vk_select(WinVk *s, pixman_format_code_t format);
+bool win_vk_failed(QemuConsole *con);
+void win_vk_set_cleanup(QemuConsole *con, void (*cleanup)(void *),
+                        void *opaque);
 void win_vk_detach(WinVk *s);
 void win_vk_release(WinVk **owner, WinVkBuffer **buffer);
 /* The caller retains the exported NT handle. */
