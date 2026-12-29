@@ -130,6 +130,12 @@ typedef struct WinVkEvent {
     RECT client;
 } WinVkEvent;
 
+enum {
+    WV_CLOSE_REQUEST = 1,
+    WV_UNEXPECTED_QUIT,
+    WV_MESSAGE_ERROR,
+};
+
 typedef struct WinVkWindow {
     HANDLE ready;
     HWND hwnd;
@@ -140,12 +146,13 @@ typedef struct WinVkWindow {
     bool overflow;
     bool raw, native;
     LONG redraw, close;
+    DWORD pump_error;
 
     /* HWND thread only */
-    bool fullscreen, raw_positioned, raw_virtual;
+    bool teardown, fullscreen, raw_positioned, raw_virtual;
     HANDLE raw_device;
     POINT raw_point;
-    RECT restored;
+    WINDOWPLACEMENT restored;
 
     /* QEMU main loop only */
     QemuConsole *con;
@@ -237,10 +244,24 @@ static void wv_drain(EventNotifier *notify)
 {
     WinVkWindow *w = container_of(notify, WinVkWindow, notify);
     unsigned tail;
+    LONG reason;
 
     event_notifier_test_and_clear(notify);
-    if (InterlockedExchange(&w->close, 0)) {
+    reason = InterlockedExchange(&w->close, 0);
+    if (reason == WV_CLOSE_REQUEST) {
         qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_UI);
+    } else if (reason) {
+        if (reason == WV_MESSAGE_ERROR) {
+            error_report("winq-vk: GetMessageW failed (%lu)", w->pump_error);
+        } else {
+            error_report("winq-vk: unexpected WM_QUIT");
+        }
+        if (primary && primary->window == w) {
+            primary->failed = true;
+        }
+        qemu_system_shutdown_request_with_code(SHUTDOWN_CAUSE_HOST_UI,
+                                               EXIT_FAILURE);
+        return;
     }
     if (!runstate_is_live(runstate_get())) {
         /* QEMU would drop releases while stopped. Keep our state intact. */
@@ -271,8 +292,13 @@ static void wv_drain(EventNotifier *notify)
         case WM_KEYUP:
         case WM_SYSKEYDOWN:
         case WM_SYSKEYUP:
-            code = (HIWORD(e.lp) & 0x7f) | ((e.lp & (1 << 24)) ? 0x80 : 0);
-            code = qemu_input_key_number_to_linux(code);
+            /* Pause and Num Lock share scan code 0x45 on Windows. */
+            if (e.wp == VK_PAUSE || e.wp == VK_NUMLOCK) {
+                code = qemu_input_map_win32_to_linux[e.wp];
+            } else {
+                code = (HIWORD(e.lp) & 0x7f) | ((e.lp & (1 << 24)) ? 0x80 : 0);
+                code = qemu_input_key_number_to_linux(code);
+            }
             if (code) {
                 qkbd_state_key_event(w->kbd, code,
                                      e.msg == WM_KEYDOWN || e.msg == WM_SYSKEYDOWN);
@@ -405,7 +431,7 @@ static LRESULT CALLBACK wv_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     case WM_CLOSE:
         if (w->native) {
-            InterlockedExchange(&w->close, 1);
+            InterlockedCompareExchange(&w->close, WV_CLOSE_REQUEST, 0);
             event_notifier_set(&w->notify);
             return 0;
         }
@@ -435,25 +461,34 @@ static LRESULT CALLBACK wv_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     case WM_APP + 1: {
         MONITORINFO mi = { .cbSize = sizeof(mi) };
-        RECT r;
+        RECT *r = &mi.rcMonitor;
+        HMONITOR monitor;
+
         if (!w->fullscreen) {
-            GetWindowRect(hwnd, &w->restored);
-            if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
-                                 &mi)) {
+            monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            w->restored.length = sizeof(w->restored);
+            if (!GetWindowPlacement(hwnd, &w->restored) ||
+                !GetMonitorInfoW(monitor, &mi)) {
                 return 0;
             }
-            r = mi.rcMonitor;
+            w->fullscreen = true;
+            SetWindowLongPtrW(hwnd, GWL_STYLE, WS_VISIBLE | WS_POPUP);
+            SetWindowPos(hwnd, HWND_TOP, r->left, r->top, r->right - r->left,
+                         r->bottom - r->top, SWP_FRAMECHANGED);
         } else {
-            r = w->restored;
+            w->fullscreen = false;
+            SetWindowLongPtrW(hwnd, GWL_STYLE,
+                              WS_VISIBLE | WS_OVERLAPPEDWINDOW);
+            /* Restore both the show state and the normal window bounds. */
+            SetWindowPlacement(hwnd, &w->restored);
+            SetWindowPos(hwnd, NULL, 0, 0, 0, 0,
+                         SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE |
+                         SWP_NOZORDER | SWP_NOACTIVATE);
         }
-        w->fullscreen = !w->fullscreen;
-        SetWindowLongPtrW(hwnd, GWL_STYLE, WS_VISIBLE |
-                          (w->fullscreen ? WS_POPUP : WS_OVERLAPPEDWINDOW));
-        SetWindowPos(hwnd, HWND_TOP, r.left, r.top, r.right - r.left,
-                     r.bottom - r.top, SWP_FRAMECHANGED);
         return 0;
     }
     case WM_APP:
+        w->teardown = true;
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
@@ -550,9 +585,33 @@ static DWORD WINAPI wv_pump(void *opaque)
         }
     } else {
         SetEvent(w->ready);
-        while (hwnd && GetMessageW(&msg, NULL, 0, 0) > 0) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        while (hwnd) {
+            BOOL rc = GetMessageW(&msg, NULL, 0, 0);
+
+            if (rc > 0) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                continue;
+            }
+            if (w->teardown) {
+                break;
+            }
+            if (w->native) {
+                LONG reason = WV_UNEXPECTED_QUIT;
+
+                if (rc < 0) {
+                    w->pump_error = GetLastError();
+                    reason = WV_MESSAGE_ERROR;
+                }
+                InterlockedExchange(&w->close, reason);
+                event_notifier_set(&w->notify);
+                /* A live WSI surface still needs its HWND until WM_APP. */
+                if (rc == 0 && IsWindow(hwnd)) {
+                    continue;
+                }
+            }
+            DestroyWindow(hwnd);
+            break;
         }
     }
     wv_unref_window(w);
@@ -594,7 +653,8 @@ static void wv_drop_window(WinVk *s)
         s->surface = NULL;
     }
     if (s->thread) {
-        if (s->hwnd) {
+        if (s->hwnd && WaitForSingleObject(s->thread, 0) == WAIT_TIMEOUT &&
+            GetWindowThreadProcessId(s->hwnd, NULL) == GetThreadId(s->thread)) {
             PostMessageW(s->hwnd, WM_APP, 0, 0);
         }
         if (WaitForSingleObject(s->thread, 2000) != WAIT_OBJECT_0) {
