@@ -138,15 +138,22 @@ typedef struct WinVkWindow {
     WinVkEvent fifo[256];
     unsigned head, tail;
     bool overflow;
+    bool raw, native;
+    LONG redraw, close;
+
+    /* HWND thread only */
+    bool fullscreen, raw_positioned, raw_virtual;
+    HANDLE raw_device;
+    POINT raw_point;
+    RECT restored;
 
     /* QEMU main loop only */
     QemuConsole *con;
     QKbdState *kbd;
     uint32_t buttons;
     int x, y;
-    bool positioned, fullscreen, raw, native;
-    RECT restored;
-    LONG redraw, close;
+    int wheel_x, wheel_y;
+    bool positioned;
 } WinVkWindow;
 
 static void wv_unref_window(WinVkWindow *w)
@@ -175,7 +182,31 @@ static void wv_lift(WinVkWindow *w)
     qkbd_state_lift_all_keys(w->kbd);
     wv_buttons(w, 0);
     w->positioned = false;
+    w->wheel_x = w->wheel_y = 0;
     qemu_input_event_sync();
+}
+
+static void wv_wheel(WinVkWindow *w, bool horizontal, int delta)
+{
+    int *pending = horizontal ? &w->wheel_x : &w->wheel_y;
+
+    *pending += delta;
+    while (abs(*pending) >= WHEEL_DELTA) {
+        InputButton button;
+
+        if (horizontal) {
+            button = *pending > 0 ? INPUT_BUTTON_WHEEL_RIGHT :
+                                    INPUT_BUTTON_WHEEL_LEFT;
+        } else {
+            button = *pending > 0 ? INPUT_BUTTON_WHEEL_UP :
+                                    INPUT_BUTTON_WHEEL_DOWN;
+        }
+        *pending += *pending > 0 ? -WHEEL_DELTA : WHEEL_DELTA;
+        qemu_input_queue_btn(w->con, button, true);
+        qemu_input_event_sync();
+        qemu_input_queue_btn(w->con, button, false);
+        qemu_input_event_sync();
+    }
 }
 
 static void wv_drain(EventNotifier *notify)
@@ -191,7 +222,6 @@ static void wv_drain(EventNotifier *notify)
     while (w->head != tail) {
         WinVkEvent e = w->fifo[w->head];
         unsigned code;
-        InputButton wheel;
         int x = (short)LOWORD(e.lp), y = (short)HIWORD(e.lp);
 
         qatomic_store_release(&w->head, (w->head + 1) % ARRAY_SIZE(w->fifo));
@@ -220,12 +250,9 @@ static void wv_drain(EventNotifier *notify)
             }
             continue;
         case WM_MOUSEWHEEL:
-            wheel = GET_WHEEL_DELTA_WPARAM(e.wp) > 0 ?
-                    INPUT_BUTTON_WHEEL_UP : INPUT_BUTTON_WHEEL_DOWN;
-            qemu_input_queue_btn(w->con, wheel, true);
-            qemu_input_event_sync();
-            qemu_input_queue_btn(w->con, wheel, false);
-            break;
+        case WM_MOUSEHWHEEL:
+            wv_wheel(w, e.msg == WM_MOUSEHWHEEL, GET_WHEEL_DELTA_WPARAM(e.wp));
+            continue;
         default:
             if (qemu_input_is_absolute(w->con)) {
                 int xmax = MAX(e.client.right - 1, 1);
@@ -239,7 +266,9 @@ static void wv_drain(EventNotifier *notify)
             w->x = x;
             w->y = y;
             w->positioned = true;
-            wv_buttons(w, LOWORD(e.wp));
+            /* A drag from another window must not reassert a lost press. */
+            wv_buttons(w, e.msg == WM_MOUSEMOVE ? w->buttons & LOWORD(e.wp) :
+                                                  LOWORD(e.wp));
             break;
         }
         qemu_input_event_sync();
@@ -267,6 +296,44 @@ static void wv_post(WinVkWindow *w, HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     event_notifier_set(&w->notify);
 }
 
+/*
+ * Raw Input owns relative motion only. Legacy messages supply the guest
+ * tablet position, buttons and wheels, even for absolute raw devices.
+ */
+static void wv_raw_motion(WinVkWindow *w, HWND hwnd, const RAWINPUT *data)
+{
+    const RAWMOUSE *mouse = &data->data.mouse;
+    int dx = mouse->lLastX, dy = mouse->lLastY;
+
+    if (mouse->usFlags & MOUSE_MOVE_ABSOLUTE) {
+        bool virt = mouse->usFlags & MOUSE_VIRTUAL_DESKTOP;
+        int width = GetSystemMetrics(virt ? SM_CXVIRTUALSCREEN : SM_CXSCREEN);
+        int height = GetSystemMetrics(virt ? SM_CYVIRTUALSCREEN : SM_CYSCREEN);
+        POINT point = {
+            MulDiv(dx, width - 1, USHRT_MAX),
+            MulDiv(dy, height - 1, USHRT_MAX),
+        };
+
+        /* The desktop origin cancels when subtracting successive points. */
+        if (w->raw_positioned && data->header.hDevice == w->raw_device &&
+            virt == w->raw_virtual) {
+            dx = point.x - w->raw_point.x;
+            dy = point.y - w->raw_point.y;
+        } else {
+            dx = dy = 0;
+        }
+        w->raw_device = data->header.hDevice;
+        w->raw_virtual = virt;
+        w->raw_point = point;
+        w->raw_positioned = true;
+    } else if (dx || dy) {
+        w->raw_positioned = false;
+    }
+    if (dx || dy) {
+        wv_post(w, hwnd, WM_INPUT, dx, dy);
+    }
+}
+
 static LRESULT CALLBACK wv_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     WinVkWindow *w = (WinVkWindow *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
@@ -282,6 +349,9 @@ static LRESULT CALLBACK wv_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_SIZE:
         InterlockedExchange(&w->redraw, 1);
         break;
+    case WM_DISPLAYCHANGE:
+        w->raw_positioned = false;
+        break;
     case WM_DPICHANGED: {
         RECT *r = (RECT *)lp;
         SetWindowPos(hwnd, NULL, r->left, r->top, r->right - r->left,
@@ -291,11 +361,11 @@ static LRESULT CALLBACK wv_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_INPUT: {
         RAWINPUT data;
         UINT size = sizeof(data);
-        if (GetRawInputData((HRAWINPUT)lp, RID_INPUT, &data, &size,
+        if (GetFocus() == hwnd &&
+            GetRawInputData((HRAWINPUT)lp, RID_INPUT, &data, &size,
                             sizeof(data.header)) == sizeof(data) &&
-            data.header.dwType == RIM_TYPEMOUSE &&
-            !(data.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE)) {
-            wv_post(w, hwnd, msg, data.data.mouse.lLastX, data.data.mouse.lLastY);
+            data.header.dwType == RIM_TYPEMOUSE) {
+            wv_raw_motion(w, hwnd, &data);
         }
         break;
     }
@@ -365,18 +435,23 @@ static LRESULT CALLBACK wv_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_MBUTTONUP:
     case WM_RBUTTONUP:
         wv_post(w, hwnd, msg, wp, lp);
-        if (!(wp & (MK_LBUTTON | MK_MBUTTON | MK_RBUTTON))) {
+        if (GetCapture() == hwnd &&
+            !(wp & (MK_LBUTTON | MK_MBUTTON | MK_RBUTTON))) {
             ReleaseCapture();
         }
         return 0;
-    case WM_CAPTURECHANGED:
     case WM_KILLFOCUS:
+        w->raw_positioned = false;
+        if (GetCapture() == hwnd) {
+            ReleaseCapture();
+        }
+        /* fall through */
+    case WM_CAPTURECHANGED:
         wv_post(w, hwnd, msg, 0, 0);
         return 0;
     case WM_SYSKEYDOWN:
-    case WM_SYSKEYUP:
         if (wp == VK_RETURN && (lp & (1 << 29))) {
-            if (msg == WM_SYSKEYDOWN && !(lp & (1 << 30))) {
+            if (!(lp & (1 << 30))) {
                 PostMessageW(hwnd, WM_APP + 1, 0, 0);
             }
             return 0;
@@ -385,10 +460,13 @@ static LRESULT CALLBACK wv_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             break; /* retain host Alt+F4 */
         }
         /* fall through */
+    case WM_SYSKEYUP:
+        /* QKbdState only forwards releases for keys the guest received. */
     case WM_KEYDOWN:
     case WM_KEYUP:
     case WM_MOUSEMOVE:
     case WM_MOUSEWHEEL:
+    case WM_MOUSEHWHEEL:
         wv_post(w, hwnd, msg, wp, lp);
         return 0;
     }
