@@ -93,12 +93,13 @@ struct WinVk {
     HGLRC root;
     WinVkBuffer upload;
     void *mapped;
-    bool dirty, blob, failed;
+    bool dirty, blob, failed, sized;
     GLuint tex, read_fb, draw_fb, shared_tex, gl_memory;
     uint32_t x, y, w, h;
     bool top;
     VkImage shared;
     VkDeviceMemory shared_mem;
+    HANDLE external;
     uint32_t shared_w, shared_h;
     VkSemaphore ready, done;
     GLuint gl_ready, gl_done;
@@ -305,6 +306,27 @@ static LRESULT CALLBACK wv_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         /* The next FLUSH retires the surface before replacing this HWND. */
         ShowWindow(hwnd, SW_HIDE);
         return 0;
+    case WM_APP + 2: {
+        RECT client, outer;
+        MONITORINFO mi = { .cbSize = sizeof(mi) };
+        int width, height;
+
+        if (w->fullscreen || IsZoomed(hwnd) || IsIconic(hwnd) ||
+            !GetWindowRect(hwnd, &outer) || !GetClientRect(hwnd, &client) ||
+            !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
+            return 0;
+        }
+        width = wp + outer.right - outer.left - client.right;
+        height = lp + outer.bottom - outer.top - client.bottom;
+        if (width <= mi.rcWork.right - mi.rcWork.left &&
+            height <= mi.rcWork.bottom - mi.rcWork.top) {
+            SetWindowPos(hwnd, NULL,
+                         MIN(outer.left, mi.rcWork.right - width),
+                         MIN(outer.top, mi.rcWork.bottom - height),
+                         width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        return 0;
+    }
     case WM_APP + 1: {
         MONITORINFO mi = { .cbSize = sizeof(mi) };
         RECT r;
@@ -1144,6 +1166,10 @@ static void wv_drop_gl(WinVk *s)
     }
     s->ready = s->done = NULL;
     s->shared = NULL;
+    if (s->external) {
+        CloseHandle(s->external);
+        s->external = NULL;
+    }
     s->shared_mem = NULL;
     s->pending = false;
 }
@@ -1231,9 +1257,12 @@ static bool wv_shared_image(WinVk *s)
                                  &dedicated);
     glImportMemoryWin32HandleEXT(s->gl_memory, req.size,
                                  GL_HANDLE_TYPE_OPAQUE_WIN32_EXT, handle);
-    CloseHandle(handle);
+    /* The WGL driver may defer opening the NT allocation until storage
+     * creation. Retain it until the importing GL memory object is gone. */
+    s->external = handle;
     glGenTextures(1, &s->shared_tex);
     glBindTexture(GL_TEXTURE_2D, s->shared_tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_TILING_EXT, GL_OPTIMAL_TILING_EXT);
     glTexStorageMem2DEXT(GL_TEXTURE_2D, 1, GL_RGBA8, s->w, s->h, s->gl_memory, 0);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s->draw_fb);
     glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
@@ -1375,6 +1404,11 @@ static void wv_texture(DisplayChangeListener *dcl, uint32_t id, bool top,
     WinVk *s = container_of(dcl, WinVk, dcl);
 
     s->blob = false;
+    if (!s->sized && w && h && w <= INT_MAX / 2 && h <= INT_MAX / 2) {
+        /* Start at 1:1. Subsequent scanout changes respect user resizing. */
+        PostMessageW(s->hwnd, WM_APP + 2, w, h);
+        s->sized = true;
+    }
     s->tex = id;
     s->top = top;
     s->x = x;

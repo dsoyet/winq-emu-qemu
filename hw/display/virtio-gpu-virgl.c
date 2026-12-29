@@ -1820,6 +1820,21 @@ static int virtio_gpu_virgl_init(VirtIOGPU *g)
     }
 #endif
 
+#ifdef CONFIG_WIN32_VULKAN
+    if (win_vk_enabled(g->parent_obj.scanout[0].con) &&
+        virtio_gpu_venus_enabled(g->parent_obj.conf)) {
+        typedef void (*EnableScanout)(void);
+        HMODULE dll = GetModuleHandleW(L"libvirglrenderer-1.dll");
+        EnableScanout enable = dll ? (EnableScanout)(void *)GetProcAddress(
+            dll, "virgl_renderer_enable_win32_scanout") : NULL;
+
+        if (!enable) {
+            error_report("win32-vulkan requires renderer scanout support");
+            return -ENOTSUP;
+        }
+        enable();
+    }
+#endif
     ret = virgl_renderer_init(g, flags, &virtio_gpu_3d_cbs);
     if (ret != 0) {
         error_report("virgl could not be initialized: %d", ret);
