@@ -558,7 +558,8 @@ static void wv_set_dpi(void)
 static DWORD WINAPI wv_pump(void *opaque)
 {
     WinVkWindow *w = opaque;
-    WNDCLASSW wc = {
+    WNDCLASSEXW wc = {
+        .cbSize = sizeof(wc),
         .style = CS_OWNDC, .lpfnWndProc = wv_proc, .hInstance = GetModuleHandleW(NULL),
         .hCursor = LoadCursor(NULL, IDC_ARROW),
         .lpszClassName = L"WINQ-Vulkan",
@@ -567,11 +568,21 @@ static DWORD WINAPI wv_pump(void *opaque)
     HWND hwnd = NULL;
 
     wv_set_dpi();
-    if (RegisterClassW(&wc) || GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
+    wc.hIcon = LoadImageW(wc.hInstance, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                          GetSystemMetrics(SM_CXICON),
+                          GetSystemMetrics(SM_CYICON), LR_SHARED);
+    wc.hIconSm = LoadImageW(wc.hInstance, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                            GetSystemMetrics(SM_CXSMICON),
+                            GetSystemMetrics(SM_CYSMICON), LR_SHARED);
+    if (RegisterClassExW(&wc) || GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
         hwnd = CreateWindowExW(0, wc.lpszClassName, L"WINQ Vulkan",
                                WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT,
                                CW_USEDEFAULT, 960, 640, NULL, NULL, wc.hInstance,
                                w);
+    }
+    if (hwnd) {
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)wc.hIcon);
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)wc.hIconSm);
     }
     if (hwnd && w->native) {
         RAWINPUTDEVICE mouse = { 1, 2, 0, hwnd };

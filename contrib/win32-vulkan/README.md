@@ -1,0 +1,64 @@
+# QEMU 11.2.0.1 for Windows x86_64
+
+Custom Win32 Vulkan distribution based on upstream QEMU v11.2.0
+(88504569ca0b866453260fbc01f7990bbbf40b47), Core V2.7 fork a1c87498d,
+and virglrenderer 1.3.0 (8bcec45ff8bd7e829522a245fb127079680c6980).
+Packaging revision 1. Independent of the official Windows distribution.
+
+Install with `scoop install dev/qemu -g` or extract the entire ZIP into one
+directory. Keep share and DLLs beside the executables. Requires Windows x64
+with Windows Hypervisor Platform, Media Foundation, and a vendor GPU driver
+with Vulkan and OpenGL for graphical use. The system supplies vulkan-1.dll.
+
+Run `qemu-system-x86_64 -readconfig vm.cfg -display win32-vulkan`.
+Interactive desktop sessions default to win32-vulkan. Replace SDL or GTK
+display options and remove their backend-specific arguments. Use
+`-display none` or `-nographic` for unattended use. SSH sessions identified
+by SSH_CONNECTION or SSH_CLIENT and invisible window stations skip the
+Vulkan default. There is no automatic fallback on graphics initialization errors.
+
+Includes WHPX, host CPU, Q35, VirtIO disk and networking, user networking,
+VirGL, Venus, DirectSound (ich9-intel-hda and hda-output), QMP, HMP and serial.
+Use `-accel whpx -cpu host`. The share directory contains SeaBIOS, VGA BIOS,
+network and boot ROMs, EDK2 x86_64 code and Secure Boot capable code.
+For UEFI use `-bios edk2-x86_64-code.fd` or configure pflash and a compatible
+variable store for the VM. No enrolled keys or private variable store included.
+Secure Boot requires separate guest configuration.
+
+Only qemu-system-x86_64, qemu-img and qemu-io are shipped. No other targets,
+TCG, SDL, GTK, VNC, curses, D-Bus display, plugins, guest agent, qemu-edid,
+qemu-nbd or qemu-storage-daemon. Existing synchronous scanout constraints
+apply. A producer must complete its writes before FLUSH.
+
+## Sources and rebuilding
+
+[Release and source archives](https://github.com/dsoyet/winq-emu-qemu/releases/tag/v11.2.0-win32-vulkan.1).
+QEMU is GPL-2.0-only as a whole. See licenses for QEMU, virglrenderer,
+SeaBIOS, iPXE and DLL terms, and share/edk2-licenses.txt for EDK2.
+SeaBIOS supplies the VGA images. QEMU pc-bios/optionrom supplies the boot
+helpers. Firmware build rules are in roms and pc-bios. MSYS2 source packages
+include the distribution recipes. GCC runtime exception applies to libgcc.
+
+Use the Core V2.7 workspace layout on Windows with MSYS2 bash, uv and Task.
+Extract the UCRT64 packages listed in contrib/win32-vulkan/toolchain.sha256
+from https://repo.msys2.org/mingw/ucrt64/ into dist/m20 (preserve ucrt64).
+Put the tagged QEMU tree at dist/m20/release-src, keycodemapdb f5772a62ec52591ff6870b7e8ef32482371f22c6
+in its subprojects/keycodemapdb and the renderer tree at dist/v1/native-renderer.
+Extract the companion dependency archive into dist/q-release/sources.
+Use LF line endings for shell scripts. From the workspace root in PowerShell:
+
+```powershell
+$u = "$pwd/dist/m20/ucrt64"
+$env:PATH = "$u/bin;$env:PATH"
+$env:CC = "gcc"
+$env:PKG_CONFIG_PATH = "$u/lib/pkgconfig"
+$env:PYTHONDONTWRITEBYTECODE = "1"
+meson setup --prefix "$u" dist/v1/native-renderer-build dist/v1/native-renderer -Dvenus=true -Dvideo=true -Dtests=false -Dcheck-gl-errors=true
+ninja -C dist/v1/native-renderer-build
+meson install -C dist/v1/native-renderer-build --no-rebuild
+task -t dist/m20/release-src/contrib/win32-vulkan/Taskfile.yml package
+```
+
+Start with an empty release-build when changing configure options. The complete
+configure command is in build.sh. Output goes to dist/q-release. Build paths,
+timestamps and ZIP metadata may affect hashes.

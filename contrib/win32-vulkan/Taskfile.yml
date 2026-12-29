@@ -1,0 +1,11 @@
+version: '3'
+tasks:
+  build:
+    dir: '{{.TASKFILE_DIR}}/../../../../..'
+    cmds:
+      - bash dist/m20/release-src/contrib/win32-vulkan/build.sh
+  package:
+    deps: [build]
+    dir: '{{.TASKFILE_DIR}}/../../../../..'
+    cmds:
+      - uv run --no-project python dist/m20/release-src/contrib/win32-vulkan/package.py

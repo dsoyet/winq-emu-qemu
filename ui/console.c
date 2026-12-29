@@ -1406,6 +1406,9 @@ bool qemu_display_find_default(DisplayOptions *opts)
 #if defined(CONFIG_SDL)
         DISPLAY_TYPE_SDL,
 #endif
+#if defined(CONFIG_WIN32_VULKAN)
+        DISPLAY_TYPE_WIN32_VULKAN,
+#endif
 #if defined(CONFIG_COCOA)
         DISPLAY_TYPE_COCOA
 #endif
@@ -1423,6 +1426,18 @@ bool qemu_display_find_default(DisplayOptions *opts)
         if (dpys[prio[i]] == NULL) {
             continue;
         }
+#ifdef CONFIG_WIN32_VULKAN
+        if (prio[i] == DISPLAY_TYPE_WIN32_VULKAN) {
+            USEROBJECTFLAGS flags;
+
+            if (getenv("SSH_CONNECTION") || getenv("SSH_CLIENT") ||
+                !GetUserObjectInformationW(GetProcessWindowStation(), UOI_FLAGS,
+                                           &flags, sizeof(flags), NULL) ||
+                !(flags.dwFlags & WSF_VISIBLE)) {
+                continue;
+            }
+        }
+#endif
         opts->type = prio[i];
         return true;
     }
