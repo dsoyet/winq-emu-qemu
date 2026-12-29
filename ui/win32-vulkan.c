@@ -371,6 +371,19 @@ static LRESULT CALLBACK wv_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+/* Vulkan queries the client area on the submitting thread. Both threads
+ * must see the same physical pixels, including after a monitor change. */
+static void wv_set_dpi(void)
+{
+    typedef DPI_AWARENESS_CONTEXT (WINAPI *DpiFn)(DPI_AWARENESS_CONTEXT);
+    DpiFn dpi = (DpiFn)(void *)GetProcAddress(GetModuleHandleW(L"user32.dll"),
+                                              "SetThreadDpiAwarenessContext");
+
+    if (dpi) {
+        dpi(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
 static DWORD WINAPI wv_pump(void *opaque)
 {
     WinVkWindow *w = opaque;
@@ -382,13 +395,7 @@ static DWORD WINAPI wv_pump(void *opaque)
     MSG msg;
     HWND hwnd = NULL;
 
-    typedef DPI_AWARENESS_CONTEXT (WINAPI *DpiFn)(DPI_AWARENESS_CONTEXT);
-    DpiFn dpi = (DpiFn)(void *)GetProcAddress(GetModuleHandleW(L"user32.dll"),
-                                              "SetThreadDpiAwarenessContext");
-
-    if (dpi) {
-        dpi(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    }
+    wv_set_dpi();
     if (RegisterClassW(&wc) || GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
         hwnd = CreateWindowExW(0, wc.lpszClassName, L"WINQ Vulkan",
                                WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT,
@@ -1439,6 +1446,7 @@ static void wv_start(DisplayState *ds, DisplayOptions *opts)
     WinVk *s = primary = g_new0(WinVk, 1);
     uint8_t uuid[16], *match = NULL;
 
+    wv_set_dpi();
     s->con = qemu_console_lookup_default();
     if (!s->con || !qemu_console_is_graphic(s->con) || !wv_window(s)) {
         error_report("winq-vk: a primary graphics console and HWND are required");
