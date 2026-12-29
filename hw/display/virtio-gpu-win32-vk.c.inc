@@ -26,6 +26,7 @@
     F(BeginCommandBuffer) F(EndCommandBuffer) F(CmdPipelineBarrier) \
     F(CmdCopyBufferToImage) F(CmdBlitImage) F(QueueSubmit) F(QueueWaitIdle) \
     F(CreateFence) F(DestroyFence) F(ResetFences) F(WaitForFences) \
+    F(CreateSemaphore) F(DestroySemaphore) \
     F(CreateWin32SurfaceKHR) F(DestroySurfaceKHR) F(GetPhysicalDeviceSurfaceSupportKHR) \
     F(GetPhysicalDeviceSurfaceCapabilitiesKHR) F(GetPhysicalDeviceSurfaceFormatsKHR) \
     F(CreateSwapchainKHR) F(DestroySwapchainKHR) F(GetSwapchainImagesKHR) \
@@ -54,6 +55,8 @@ typedef struct WinVk {
     VkSwapchainKHR swap;
     VkExtent2D extent;
     VkImage *images;
+    VkSemaphore *rendered;
+    uint32_t semaphores;
     VkImage staging;
     VkDeviceMemory memory;
     uint32_t width, height;
@@ -298,6 +301,10 @@ static DWORD WINAPI wv_pump(void *opaque)
 
 static void wv_drop_swap(WinVk *s)
 {
+    while (s->semaphores) {
+        s->DestroySemaphore(s->dev, s->rendered[--s->semaphores], NULL);
+    }
+    g_clear_pointer(&s->rendered, g_free);
     if (s->swap) {
         s->DestroySwapchainKHR(s->dev, s->swap, NULL);
         s->swap = NULL;
@@ -443,6 +450,13 @@ static bool wv_swap(WinVk *s)
     WV_CHECK(s->GetSwapchainImagesKHR(s->dev, s->swap, &n, NULL));
     s->images = g_new(VkImage, n);
     WV_CHECK(s->GetSwapchainImagesKHR(s->dev, s->swap, &n, s->images));
+    /* Only reuse a present semaphore after reacquiring its image. */
+    s->rendered = g_new(VkSemaphore, n);
+    for (; s->semaphores < n; s->semaphores++) {
+        WV_CHECK(s->CreateSemaphore(s->dev, &(VkSemaphoreCreateInfo) {
+            WV_TYPE(SEMAPHORE_CREATE_INFO),
+        }, NULL, &s->rendered[s->semaphores]));
+    }
     qemu_log_mask(LOG_GUEST_ERROR, "winq-vk: HWND=%p swap=%ux%u images=%u\n",
                   s->hwnd, s->extent.width, s->extent.height, n);
     return true;
@@ -838,9 +852,11 @@ static bool wv_frame(WinVk *s, VkBuffer buffer,
     WV_CHECK(s->EndCommandBuffer(s->cmd));
     WV_CHECK(s->QueueSubmit(s->queue, 1, &(VkSubmitInfo) {
         WV_TYPE(SUBMIT_INFO), .commandBufferCount = 1, .pCommandBuffers = &s->cmd,
+        .signalSemaphoreCount = 1, .pSignalSemaphores = &s->rendered[i],
     }, NULL));
     status = s->QueuePresentKHR(s->queue, &(VkPresentInfoKHR) {
         WV_TYPE(PRESENT_INFO_KHR), .swapchainCount = 1,
+        .waitSemaphoreCount = 1, .pWaitSemaphores = &s->rendered[i],
         .pSwapchains = &s->swap, .pImageIndices = &i,
     });
     /* Complete the buffer read before acknowledging FLUSH, even on resize. */
