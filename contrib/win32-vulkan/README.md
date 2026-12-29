@@ -21,8 +21,11 @@ Includes WHPX, host CPU, Q35, VirtIO disk and networking, user networking,
 VirGL, Venus, DirectSound (ich9-intel-hda and hda-output), QMP, HMP and serial.
 Use `-accel whpx -cpu host`. The share directory contains SeaBIOS, VGA BIOS,
 network and boot ROMs, EDK2 x86_64 code and Secure Boot capable code.
-For UEFI use `-bios edk2-x86_64-code.fd` or configure pflash and a compatible
-variable store for the VM. No enrolled keys or private variable store included.
+Use a primary graphics device with Vulkan. For a VM without a graphics device,
+select `-display none`. For UEFI, pass the actual pflash file path, for example
+`-drive "if=pflash,format=raw,readonly=on,file=$((Get-Command qemu-system-x86_64.exe).Source | Split-Path)\share\edk2-x86_64-code.fd"`
+in PowerShell. Supply a compatible per-VM variable store as needed.
+No enrolled keys or private variable store included.
 Secure Boot requires separate guest configuration.
 
 Only qemu-system-x86_64, qemu-img and qemu-io are shipped. No other targets,
