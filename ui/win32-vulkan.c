@@ -150,6 +150,7 @@ typedef struct WinVkWindow {
     /* QEMU main loop only */
     QemuConsole *con;
     QKbdState *kbd;
+    VMChangeStateEntry *vmstate;
     uint32_t buttons;
     int x, y;
     int wheel_x, wheel_y;
@@ -180,10 +181,33 @@ static void wv_buttons(WinVkWindow *w, uint32_t state)
 static void wv_lift(WinVkWindow *w)
 {
     qkbd_state_lift_all_keys(w->kbd);
-    wv_buttons(w, 0);
+    if (w->buttons) {
+        wv_buttons(w, 0);
+        qemu_input_event_sync();
+    }
     w->positioned = false;
     w->wheel_x = w->wheel_y = 0;
-    qemu_input_event_sync();
+}
+
+static void wv_reset_input(WinVkWindow *w)
+{
+    unsigned tail;
+
+    qatomic_xchg(&w->overflow, false);
+    tail = qatomic_load_acquire(&w->tail);
+    qatomic_store_release(&w->head, tail);
+    wv_lift(w);
+}
+
+static void wv_vm_state(void *opaque, bool running, RunState state)
+{
+    if (running) {
+        /*
+         * Input is live again. Discard paused events before releasing
+         * the keys and buttons the guest saw before the stop.
+         */
+        wv_reset_input(opaque);
+    }
 }
 
 static void wv_wheel(WinVkWindow *w, bool horizontal, int delta)
@@ -218,10 +242,15 @@ static void wv_drain(EventNotifier *notify)
     if (InterlockedExchange(&w->close, 0)) {
         qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_UI);
     }
+    if (!runstate_is_live(runstate_get())) {
+        /* QEMU would drop releases while stopped. Keep our state intact. */
+        return;
+    }
     tail = qatomic_load_acquire(&w->tail);
     while (w->head != tail) {
         WinVkEvent e = w->fifo[w->head];
         unsigned code;
+        uint32_t buttons;
         int x = (short)LOWORD(e.lp), y = (short)HIWORD(e.lp);
 
         qatomic_store_release(&w->head, (w->head + 1) % ARRAY_SIZE(w->fifo));
@@ -266,18 +295,23 @@ static void wv_drain(EventNotifier *notify)
             w->x = x;
             w->y = y;
             w->positioned = true;
-            /* A drag from another window must not reassert a lost press. */
-            wv_buttons(w, e.msg == WM_MOUSEMOVE ? w->buttons & LOWORD(e.wp) :
-                                                  LOWORD(e.wp));
+            /* Only a fresh down can reassert a button after capture loss. */
+            buttons = w->buttons;
+            if (e.msg == WM_LBUTTONDOWN) {
+                buttons |= MK_LBUTTON;
+            } else if (e.msg == WM_MBUTTONDOWN) {
+                buttons |= MK_MBUTTON;
+            } else if (e.msg == WM_RBUTTONDOWN) {
+                buttons |= MK_RBUTTON;
+            }
+            wv_buttons(w, buttons & LOWORD(e.wp));
             break;
         }
         qemu_input_event_sync();
     }
-    if (qatomic_xchg(&w->overflow, false)) {
+    if (qatomic_read(&w->overflow)) {
         /* Discard any remaining input after a possibly lost release. */
-        tail = qatomic_load_acquire(&w->tail);
-        qatomic_store_release(&w->head, tail);
-        wv_lift(w);
+        wv_reset_input(w);
     }
 }
 
@@ -544,8 +578,11 @@ static void wv_drop_swap(WinVk *s)
 static void wv_drop_window(WinVk *s)
 {
     if (s->window) {
+        qemu_del_vm_change_state_handler(s->window->vmstate);
         event_notifier_set_handler(&s->window->notify, NULL);
-        wv_lift(s->window);
+        if (runstate_is_live(runstate_get())) {
+            wv_lift(s->window);
+        }
         qkbd_state_free(s->window->kbd);
         s->window->kbd = NULL;
         s->window->con = NULL;
@@ -621,6 +658,8 @@ static bool wv_window(WinVk *s)
     if (!s->hwnd) {
         return false;
     }
+    /* Deliver releases after qdev has resumed the input devices. */
+    w->vmstate = qemu_add_vm_change_state_handler_prio(wv_vm_state, w, INT_MAX);
     return true;
 }
 
