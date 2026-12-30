@@ -1,9 +1,9 @@
-# QEMU 11.2.0.4 for Windows x86_64
+# QEMU 11.2.0.5 for Windows x86_64
 
 Custom Win32 Vulkan distribution based on upstream QEMU v11.2.0
 (88504569ca0b866453260fbc01f7990bbbf40b47), Core V2.7 fork a1c87498d,
 and virglrenderer 1.3.0 (9a317a2718181d46a54cbb5544f87d5b1a2ec184).
-Packaging revision 4. Independent of the official Windows distribution.
+Packaging revision 5. Independent of the official Windows distribution.
 
 Install with `scoop install dev/qemu -g` or extract the entire ZIP into one
 directory. Keep share and DLLs beside the executables. Requires Windows x64
@@ -29,16 +29,52 @@ No enrolled keys or private variable store included.
 Secure Boot requires separate guest configuration.
 
 Only qemu-system-x86_64, qemu-img and qemu-io are shipped. No other targets,
-TCG, SDL, GTK, VNC, SPICE, QXL, usbredir, curses, D-Bus display, plugins, guest agent, qemu-edid,
+TCG, SDL, GTK, VNC, SPICE server or viewer, QXL, usbredir, curses, D-Bus display, plugins, guest agent, qemu-edid,
 qemu-nbd or qemu-storage-daemon. Existing synchronous scanout constraints
 apply. A producer must complete its writes before FLUSH.
 
-## Native desktop controls in 11.2.0.4
+## Optional text clipboard
+
+Append these sections to the configuration of a trusted VM only.
+The interactive win32-vulkan backend starts the native clipboard peer
+after the guest negotiates clipboard support. The default is off. While
+enabled, both sides can read copied text, including the current host text.
+Only Unicode plain text is shared. The guest clients accept up to 1 MiB
+minus 28 bytes. No SPICE server, graphics driver or viewer is required.
+Leave mouse off to preserve the guest's pointing device.
+
+```ini
+[device "virtio-serial"]
+  driver = "virtio-serial-pci"
+
+[chardev "vdagent"]
+  backend = "qemu-vdagent"
+  clipboard = "on"
+  mouse = "off"
+
+[device "vdagent-port"]
+  driver = "virtserialport"
+  chardev = "vdagent"
+  name = "com.redhat.spice.0"
+```
+
+Install [clip-win](https://github.com/dsoyet/core/tree/v26-v27/guest/clip-win)
+in the Windows guest, or use the optional M8 clipboard component in the
+[Buildroot fork](https://github.com/dsoyet/buildroot). Both use the virtio
+serial port. Host and guest applications may retain clipboard history.
+
+## Native desktop controls in 11.2.0.5
 
 * With the default relative mouse, click the image once to grab it. The
   first click stays on the host. Use Ctrl+Alt and release both keys to
   ungrab. A relative device sends motion, so guest acceleration still
   applies. No USB tablet is required.
+* In a window, continue moving past an edge reported by the guest cursor
+  to release. Move back inside the focused image to recapture. Use
+  `-display win32-vulkan,auto-recapture=off` for click-only recapture or
+  `-display win32-vulkan,seamless=off` for traditional capture. Fullscreen,
+  button drags and guests without cursor feedback retain capture. Use
+  Ctrl+Alt for manual release.
 * Absolute devices map directly to the image, excluding black bars. The
   backend follows QEMU's active mouse, supports five buttons and both wheel
   axes, and uses the guest cursor shape and hotspot when supplied. For a
@@ -85,7 +121,7 @@ device address or product ID. Physical Android testing is pending.
 
 ## Sources and rebuilding
 
-[Release and source archives](https://github.com/dsoyet/winq-emu-qemu/releases/tag/v11.2.0-win32-vulkan.4).
+[Release and source archives](https://github.com/dsoyet/winq-emu-qemu/releases/tag/v11.2.0-win32-vulkan.5).
 QEMU is GPL-2.0-only as a whole. See licenses for QEMU, virglrenderer,
 SeaBIOS, iPXE and DLL terms, and share/edk2-licenses.txt for EDK2.
 SeaBIOS supplies the VGA images. QEMU pc-bios/optionrom supplies the boot
@@ -98,6 +134,9 @@ from https://repo.msys2.org/mingw/ucrt64/ into dist/m20 (preserve ucrt64).
 Put the tagged QEMU tree at dist/m20/release-src, keycodemapdb f5772a62ec52591ff6870b7e8ef32482371f22c6
 in its subprojects/keycodemapdb and the renderer tree at dist/v1/native-renderer.
 Extract the companion dependency archive into dist/q-release/sources.
+Put spice-protocol-0.14.5.tar.xz from that archive in dist/m20/release-build-211
+to build offline. Otherwise build.sh downloads and verifies these headers.
+The existing QEMU core still uses GLib. The clipboard adds no runtime DLL.
 The toolchain lock includes mingw-w64-ucrt-x86_64-libusb 1.0.30-1.
 Check the package SHA-256 against toolchain.sha256 before extraction.
 For a revision 1 workspace, add just that UCRT64 package and rerun the
@@ -119,6 +158,6 @@ meson install -C dist/v1/native-renderer-build --no-rebuild
 task -t dist/m20/release-src/contrib/win32-vulkan/Taskfile.yml package
 ```
 
-Start with an empty release-build when changing configure options. The complete
+Start with an empty release-build-211 when changing configure options. The complete
 configure command is in build.sh. Output goes to dist/q-release. Build paths,
 timestamps and ZIP metadata may affect hashes.

@@ -10,9 +10,9 @@ qemu = here.parents[1]
 bios = qemu / "pc-bios"
 dist = Path("dist")
 ucrt = dist / "m20/ucrt64"
-build = dist / "m20/release-build"
+build = dist / "m20/release-build-211"
 out = dist / "q-release"
-archive = out / "qemu-11.2.0.4-windows-x86_64.zip"
+archive = out / "qemu-11.2.0.5-windows-x86_64.zip"
 
 with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
     for name in ("qemu-system-x86_64.exe", "qemu-img.exe", "qemu-io.exe"):
@@ -21,6 +21,9 @@ with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
                    libglib-2.0-0 libgmodule-2.0-0 libgobject-2.0-0 libiconv-2 libintl-8
                    libpcre2-8-0 libpixman-1-0 libslirp-0 libusb-1.0 libwinpthread-1 libz-1 libzstd""".split():
         z.write(ucrt / "bin" / (name + ".dll"), name + ".dll")
+    protocol = build / "spice-protocol-0.14.5"
+    notice = (protocol / "spice/vd_agent.h").read_text().split("*/", 1)[0]
+    z.writestr("licenses/spice-protocol.txt", notice + "*/\n")
     renderer = "libvirglrenderer-1.dll"
     z.write(dist / "v1/native-renderer-build/src" / renderer, renderer)
     z.write(dist / "v1/native-renderer/COPYING", "licenses/virglrenderer.txt")

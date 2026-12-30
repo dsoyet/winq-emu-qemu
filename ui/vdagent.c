@@ -12,6 +12,9 @@
 #include "ui/clipboard.h"
 #include "ui/console.h"
 #include "ui/input.h"
+#ifdef CONFIG_WIN32_VULKAN
+#include "win32-clipboard.h"
+#endif
 #include "migration/vmstate.h"
 #include "trace.h"
 
@@ -20,7 +23,8 @@
 
 #include "spice/vd_agent.h"
 
-#define VDAGENT_BUFFER_LIMIT (1 * MiB)
+/* Allow a MiB of text plus message, selection and type. */
+#define VDAGENT_BUFFER_LIMIT (1 * MiB + 32)
 #define VDAGENT_MOUSE_DEFAULT true
 #define VDAGENT_CLIPBOARD_DEFAULT false
 
@@ -56,6 +60,9 @@ struct VDAgentChardev {
 
     /* clipboard */
     QemuClipboardPeer cbpeer;
+#ifdef CONFIG_WIN32_VULKAN
+    Win32Clipboard *winclip;
+#endif
     uint32_t last_serial[QEMU_CLIPBOARD_SELECTION__COUNT];
     uint32_t cbpending[QEMU_CLIPBOARD_SELECTION__COUNT];
 };
@@ -472,7 +479,9 @@ static void vdagent_clipboard_notify(Notifier *notifier, void *data)
 
     switch (notify->type) {
     case QEMU_CLIPBOARD_UPDATE_INFO:
-        vdagent_clipboard_update_info(vd, notify->info);
+        if (have_clipboard(vd)) {
+            vdagent_clipboard_update_info(vd, notify->info);
+        }
         return;
     case QEMU_CLIPBOARD_RESET_SERIAL:
         vdagent_clipboard_reset_serial(vd);
@@ -699,6 +708,25 @@ static void vdagent_clipboard_peer_register(VDAgentChardev *vd)
     vd->cbpeer.notifier.notify = vdagent_clipboard_notify;
     vd->cbpeer.request = vdagent_clipboard_request;
     qemu_clipboard_peer_register(&vd->cbpeer);
+#ifdef CONFIG_WIN32_VULKAN
+    if (!vd->mouse) {
+        vd->winclip = win32_clipboard_start(&vd->cbpeer);
+    }
+#endif
+}
+
+static void vdagent_clipboard_peer_unregister(VDAgentChardev *vd)
+{
+    if (!vd->cbpeer.notifier.notify) {
+        return;
+    }
+#ifdef CONFIG_WIN32_VULKAN
+    win32_clipboard_stop(vd->winclip);
+    vd->winclip = NULL;
+#endif
+    qemu_clipboard_peer_unregister(&vd->cbpeer);
+    memset(&vd->cbpeer, 0, sizeof(vd->cbpeer));
+    memset(vd->cbpending, 0, sizeof(vd->cbpending));
 }
 
 static void vdagent_chr_recv_caps(VDAgentChardev *vd, VDAgentMessage *msg)
@@ -727,9 +755,19 @@ static void vdagent_chr_recv_caps(VDAgentChardev *vd, VDAgentMessage *msg)
 
     memset(vd->last_serial, 0, sizeof(vd->last_serial));
 
-    if (have_clipboard(vd)) {
+    if (!have_clipboard(vd)) {
+        vdagent_clipboard_peer_unregister(vd);
+    } else if (!vd->cbpeer.notifier.notify) {
         qemu_clipboard_reset_serial();
         vdagent_clipboard_peer_register(vd);
+    } else if (caps->request) {
+        /* An agent can restart without its service closing the port. */
+        QemuClipboardInfo *info =
+            qemu_clipboard_info(QEMU_CLIPBOARD_SELECTION_CLIPBOARD);
+
+        if (info && info->owner && !info->owner->guest) {
+            vdagent_send_clipboard_grab(vd, info);
+        }
     }
 }
 
@@ -769,6 +807,10 @@ static void vdagent_chr_recv_chunk(VDAgentChardev *vd)
         if (vd->msgsize < sizeof(*msg)) {
             error_report("%s: message too small: %d < %zd", __func__,
                          vd->msgsize, sizeof(*msg));
+            return;
+        }
+        if (msg->protocol != VD_AGENT_PROTOCOL ||
+            msg->size > VDAGENT_BUFFER_LIMIT - sizeof(*msg)) {
             return;
         }
         if (vd->msgsize == msg->size + sizeof(*msg)) {
@@ -829,6 +871,11 @@ static int vdagent_chr_write(Chardev *chr, const uint8_t *buf, int len)
             }
 
             assert(vd->msgbuf == NULL);
+            if (!vd->chunk.size || vd->chunk.size > VD_AGENT_MAX_DATA_SIZE) {
+                vdagent_reset_bufs(vd);
+                vdagent_reset_xbuf(vd);
+                return ret;
+            }
             vd->msgbuf = g_malloc0(vd->chunk.size);
         }
 
@@ -865,14 +912,12 @@ static void vdagent_disconnect(VDAgentChardev *vd)
     vd->connected = false;
     g_byte_array_set_size(vd->outbuf, 0);
     vdagent_reset_bufs(vd);
+    vdagent_reset_xbuf(vd);
     vd->caps = 0;
     if (vd->mouse_hs) {
         qemu_input_handler_deactivate(vd->mouse_hs);
     }
-    if (vd->cbpeer.notifier.notify) {
-        qemu_clipboard_peer_unregister(&vd->cbpeer);
-        memset(&vd->cbpeer, 0, sizeof(vd->cbpeer));
-    }
+    vdagent_clipboard_peer_unregister(vd);
 }
 
 static void vdagent_chr_set_fe_open(struct Chardev *chr, int fe_open)

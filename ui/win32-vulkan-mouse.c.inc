@@ -39,6 +39,7 @@ static void wv_mouse_set(DisplayChangeListener *dcl, int x, int y, bool on)
     AcquireSRWLockExclusive(&w->cursor_lock);
     w->pending_position = (POINT){ x, y };
     w->pending_visible = on;
+    w->pending_motion = true;
     wv_publish_cursor(w);
 }
 
@@ -135,6 +136,7 @@ static void wv_ungrab(WinVkWindow *w, HWND hwnd)
 {
     RECT clip;
 
+    w->reenter = false;
     if (!w->grabbed && !w->armed && !w->held) {
         return;
     }
@@ -226,6 +228,10 @@ static void wv_apply_cursor(WinVkWindow *w, HWND hwnd)
     w->pending_shape = NULL;
     w->position = w->pending_position;
     w->visible = w->pending_visible;
+    if (w->pending_motion) {
+        w->tracked = w->grabbed && w->visible;
+        w->pending_motion = false;
+    }
     w->cursor_posted = false;
     ReleaseSRWLockExclusive(&w->cursor_lock);
     if (shape) {
@@ -233,9 +239,77 @@ static void wv_apply_cursor(WinVkWindow *w, HWND hwnd)
         g_free(w->shape);
         w->shape = shape;
     }
+    /* The virtio GPU reports the sprite origin. Venera can report
+     * negative coordinates when the hotspot is at the top or left. */
+    if (w->shape && w->visible && !w->absolute) {
+        const QEMUCursor *c = w->shape;
+
+        if (c->hot_x >= 0 && c->hot_x < c->width &&
+            c->hot_y >= 0 && c->hot_y < c->height &&
+            w->position.x <= LONG_MAX - c->hot_x &&
+            w->position.y <= LONG_MAX - c->hot_y) {
+            w->position.x += c->hot_x;
+            w->position.y += c->hot_y;
+        } else {
+            w->tracked = false;
+        }
+    }
     if (!IsIconic(hwnd)) {
         wv_reclip(w, hwnd);
     }
+}
+
+static void wv_grab(WinVkWindow *w, HWND hwnd)
+{
+    RAWINPUTDEVICE mouse = { 1, 2, 0, hwnd };
+
+    /* A queued report from a previous grab can still update the sprite. */
+    AcquireSRWLockExclusive(&w->cursor_lock);
+    w->pending_motion = false;
+    ReleaseSRWLockExclusive(&w->cursor_lock);
+    w->armed = w->reenter = w->tracked = false;
+    w->grabbed = true;
+    w->raw = w->native && RegisterRawInputDevices(&mouse, 1, sizeof(mouse));
+    wv_reclip(w, hwnd);
+}
+
+/* Use only the direction of this packet. The edge and the exit point
+ * come from a guest cursor report and the displayed image respectively. */
+static void wv_relative(WinVkWindow *w, HWND hwnd, int dx, int dy)
+{
+    SIZE g = wv_guest_size(w);
+    POINT p = w->position;
+
+    if (w->seamless && w->tracked && !w->fullscreen && !w->held &&
+        g.cx > 1 && g.cy > 1 && p.x >= 0 && p.x < g.cx &&
+        p.y >= 0 && p.y < g.cy) {
+        bool left = dx < 0 && p.x == 0;
+        bool right = dx > 0 && p.x == g.cx - 1;
+        bool top = dy < 0 && p.y == 0;
+        bool bottom = dy > 0 && p.y == g.cy - 1;
+
+        if (left || right || top || bottom) {
+            RECT r = wv_mouse_rect(w, hwnd);
+
+            if (!IsRectEmpty(&r)) {
+                p.x = left ? r.left - 1 : right ? r.right :
+                      r.left + MulDiv(p.x, r.right - r.left - 1, g.cx - 1);
+                p.y = top ? r.top - 1 : bottom ? r.bottom :
+                      r.top + MulDiv(p.y, r.bottom - r.top - 1, g.cy - 1);
+                if (ClientToScreen(hwnd, &p) &&
+                    MonitorFromPoint(p, MONITOR_DEFAULTTONULL)) {
+                    wv_ungrab(w, hwnd);
+                    w->reenter = SetCursorPos(p.x, p.y) && w->auto_recapture;
+                    return;
+                }
+            }
+        } else if ((dx && (p.x == 0 || p.x == g.cx - 1)) ||
+                   (dy && (p.y == 0 || p.y == g.cy - 1))) {
+            /* Inward motion cancels this edge until the guest responds. */
+            w->tracked = false;
+        }
+    }
+    wv_post(w, hwnd, WM_INPUT, dx, dy);
 }
 
 static void wv_mouse(WinVkWindow *w, HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -258,19 +332,31 @@ static void wv_mouse(WinVkWindow *w, HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     if (!w->absolute && !w->grabbed) {
         /* Consume the complete first click, including its release. */
         if (inside && msg == WM_LBUTTONDOWN) {
+            w->reenter = false;
             SetCapture(hwnd);
             w->armed = GetCapture() == hwnd;
         } else if (w->armed && msg == WM_LBUTTONUP) {
-            RAWINPUTDEVICE mouse = { 1, 2, 0, hwnd };
-
             if (!inside || GetCapture() != hwnd) {
                 wv_ungrab(w, hwnd);
                 return;
             }
-            w->armed = false;
-            w->grabbed = true;
-            w->raw = w->native && RegisterRawInputDevices(&mouse, 1, sizeof(mouse));
-            wv_reclip(w, hwnd);
+            wv_grab(w, hwnd);
+        } else if (w->reenter && msg == WM_MOUSEMOVE && inside &&
+                   !(wp & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON |
+                           MK_XBUTTON1 | MK_XBUTTON2)) &&
+                   GetForegroundWindow() == hwnd) {
+            /* Check live coordinates too, ignoring queued pre-warp motion
+             * and tiny reversals at the boundary. */
+            POINT now;
+            InflateRect(&image, -4, -4);
+            if (PtInRect(&image, p) && GetCursorPos(&now) &&
+                WindowFromPoint(now) == hwnd && ScreenToClient(hwnd, &now) &&
+                PtInRect(&image, now)) {
+                SetCapture(hwnd);
+                if (GetCapture() == hwnd) {
+                    wv_grab(w, hwnd);
+                }
+            }
         }
         return;
     }
@@ -290,8 +376,10 @@ static void wv_mouse(WinVkWindow *w, HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     if (msg == WM_MOUSEMOVE && w->grabbed) {
         if (!w->raw && ClientToScreen(hwnd, &p) &&
             (p.x != w->anchor.x || p.y != w->anchor.y)) {
-            wv_post(w, hwnd, WM_INPUT, p.x - w->anchor.x, p.y - w->anchor.y);
-            SetCursorPos(w->anchor.x, w->anchor.y);
+            wv_relative(w, hwnd, p.x - w->anchor.x, p.y - w->anchor.y);
+            if (w->grabbed) {
+                SetCursorPos(w->anchor.x, w->anchor.y);
+            }
         }
         return;
     }
