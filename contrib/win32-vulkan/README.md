@@ -1,9 +1,9 @@
-# QEMU 11.2.0.2 for Windows x86_64
+# QEMU 11.2.0.3 for Windows x86_64
 
 Custom Win32 Vulkan distribution based on upstream QEMU v11.2.0
 (88504569ca0b866453260fbc01f7990bbbf40b47), Core V2.7 fork a1c87498d,
-and virglrenderer 1.3.0 (8bcec45ff8bd7e829522a245fb127079680c6980).
-Packaging revision 2. Independent of the official Windows distribution.
+and virglrenderer 1.3.0 (9a317a2718181d46a54cbb5544f87d5b1a2ec184).
+Packaging revision 3. Independent of the official Windows distribution.
 
 Install with `scoop install dev/qemu -g` or extract the entire ZIP into one
 directory. Keep share and DLLs beside the executables. Requires Windows x64
@@ -33,6 +33,18 @@ TCG, SDL, GTK, VNC, SPICE, QXL, usbredir, curses, D-Bus display, plugins, guest 
 qemu-nbd or qemu-storage-daemon. Existing synchronous scanout constraints
 apply. A producer must complete its writes before FLUSH.
 
+## Changes in 11.2.0.3
+
+Venus reports the CPU-visible BAR on discrete NVIDIA GPUs as device-local
+only when a coherent system-memory alternative exists. This avoids failed
+NT-backed allocations and missing Blob objects seen with Venera 0.2.5.193
+on Windows Server 2025. Use `-d guest_errors` for the failing stage, return
+code and Blob fields. Set `VIRGL_LOG_LEVEL=info` for Vulkan allocation details.
+
+Repeated `hostfwd` entries in a `[netdev]` section now all take effect.
+Review existing rules before upgrading and use explicit loopback addresses
+for local services.
+
 ## USB passthrough
 
 This revision adds QEMU's libusb-backed usb-host device. Upgrade a global
@@ -54,7 +66,7 @@ device address or product ID. Physical Android testing is pending.
 
 ## Sources and rebuilding
 
-[Release and source archives](https://github.com/dsoyet/winq-emu-qemu/releases/tag/v11.2.0-win32-vulkan.2).
+[Release and source archives](https://github.com/dsoyet/winq-emu-qemu/releases/tag/v11.2.0-win32-vulkan.3).
 QEMU is GPL-2.0-only as a whole. See licenses for QEMU, virglrenderer,
 SeaBIOS, iPXE and DLL terms, and share/edk2-licenses.txt for EDK2.
 SeaBIOS supplies the VGA images. QEMU pc-bios/optionrom supplies the boot

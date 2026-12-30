@@ -12,7 +12,7 @@ dist = Path("dist")
 ucrt = dist / "m20/ucrt64"
 build = dist / "m20/release-build"
 out = dist / "q-release"
-archive = out / "qemu-11.2.0.2-windows-x86_64.zip"
+archive = out / "qemu-11.2.0.3-windows-x86_64.zip"
 
 with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
     for name in ("qemu-system-x86_64.exe", "qemu-img.exe", "qemu-io.exe"):

@@ -1081,6 +1081,16 @@ static void virgl_cmd_get_capset(VirtIOGPU *g,
 }
 
 #if VIRGL_VERSION_MAJOR >= 1
+static void virgl_blob_error(const struct virtio_gpu_resource_create_blob *b,
+                             const char *stage, int ret)
+{
+    qemu_log_mask(LOG_GUEST_ERROR,
+                  "virtio-gpu: %s ret=%d res=%u ctx=%u blob=%" PRIu64
+                  " mem=%u flags=%#x size=%" PRIu64 " entries=%u\n",
+                  stage, ret, b->resource_id, b->hdr.ctx_id, b->blob_id,
+                  b->blob_mem, b->blob_flags, b->size, b->nr_entries);
+}
+
 static void virgl_cmd_resource_create_blob(VirtIOGPU *g,
                                            struct virtio_gpu_ctrl_command *cmd)
 {
@@ -1120,6 +1130,7 @@ static void virgl_cmd_resource_create_blob(VirtIOGPU *g,
                                             cmd, &res->base.addrs,
                                             &res->base.iov, &res->base.iov_cnt);
         if (ret < 0) {
+            virgl_blob_error(&cblob, "guest mapping", ret);
             cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
             return;
         }
@@ -1136,8 +1147,7 @@ static void virgl_cmd_resource_create_blob(VirtIOGPU *g,
 
     ret = virgl_renderer_resource_create_blob(&virgl_args);
     if (ret) {
-        qemu_log_mask(LOG_GUEST_ERROR, "%s: virgl blob create error: %s\n",
-                      __func__, strerror(-ret));
+        virgl_blob_error(&cblob, "virgl_renderer_resource_create_blob", ret);
         cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
         virtio_gpu_cleanup_mapping(g, &res->base);
         return;
@@ -1145,9 +1155,7 @@ static void virgl_cmd_resource_create_blob(VirtIOGPU *g,
 
     ret = virgl_renderer_resource_get_info(cblob.resource_id, &info);
     if (ret) {
-        qemu_log_mask(LOG_GUEST_ERROR,
-                      "%s: resource does not have info %d: %s\n",
-                      __func__, cblob.resource_id, strerror(-ret));
+        virgl_blob_error(&cblob, "virgl_renderer_resource_get_info", ret);
         cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
         virtio_gpu_cleanup_mapping(g, &res->base);
         virgl_renderer_resource_unref(cblob.resource_id);

@@ -3,6 +3,7 @@
 #include "qapi/error.h"
 #include "qobject/qdict.h"
 #include "qobject/qlist.h"
+#include "qobject/qstring.h"
 #include "qemu/error-report.h"
 #include "qemu/option.h"
 #include "qemu/config-file.h"
@@ -143,7 +144,20 @@ static int qemu_config_foreach(FILE *fp, QEMUConfigCB *cb, void *opaque,
                 error_setg(errp, "no group defined");
                 goto out;
             }
-            qdict_put_str(qdict, arg, value);
+            /* Preserve repeated netdev hostfwd options as on the CLI. */
+            if (!strcmp(group, "netdev") && !strcmp(arg, "hostfwd") &&
+                qdict_haskey(qdict, arg)) {
+                QList *rules = qobject_to(QList, qdict_get(qdict, arg));
+
+                if (!rules) {
+                    rules = qlist_new();
+                    qlist_append_str(rules, qdict_get_str(qdict, arg));
+                    qdict_put(qdict, arg, rules);
+                }
+                qlist_append_str(rules, value);
+            } else {
+                qdict_put_str(qdict, arg, value);
+            }
             continue;
         }
         error_setg(errp, "parse error");
@@ -175,7 +189,21 @@ void qemu_config_do_parse(const char *group, QDict *qdict, void *opaque, Error *
         return;
     }
 
-    qemu_opts_from_qdict(list, qdict, errp);
+    QemuOpts *opts = qemu_opts_from_qdict(list, qdict, errp);
+    if (opts && !strcmp(group, "netdev")) {
+        QList *rules = qobject_to(QList, qdict_get(qdict, "hostfwd"));
+        QListEntry *entry;
+
+        /* qemu_opts_from_qdict only copies scalar values. */
+        if (rules) {
+            QLIST_FOREACH_ENTRY(rules, entry) {
+                QString *rule = qobject_to(QString, qlist_entry_obj(entry));
+                if (!qemu_opt_set(opts, "hostfwd", qstring_get_str(rule), errp)) {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 int qemu_config_parse(FILE *fp, QemuOptsList **lists, const char *fname, Error **errp)
