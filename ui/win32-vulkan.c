@@ -78,6 +78,7 @@ struct WinVk {
     HANDLE thread;
     QemuConsole *con;
     struct WinVkWindow *window;
+    DisplayWin32VulkanResize resize;
     bool seamless, auto_recapture;
     VkSurfaceKHR surface;
     VkSwapchainKHR swap;
@@ -99,7 +100,7 @@ struct WinVk {
     HGLRC root;
     WinVkBuffer upload;
     void *mapped;
-    bool dirty, blob, failed, sized;
+    bool dirty, blob, failed;
     GLuint tex, read_fb, draw_fb, shared_tex, gl_memory;
     uint32_t x, y, w, h;
     bool top;
@@ -156,6 +157,7 @@ typedef struct WinVkWindow {
     unsigned head, tail;
     bool overflow;
     bool native;
+    DisplayWin32VulkanResize resize;
     LONG redraw, close;
     DWORD pump_error;
 
@@ -168,6 +170,8 @@ typedef struct WinVkWindow {
     uint64_t guest_size, client_size; /* atomic pairs of physical pixels */
 
     /* HWND thread only */
+    SIZE fitted_guest;
+    bool manual_size;
     bool teardown, fullscreen, raw_positioned, raw_virtual;
     bool running, absolute, armed, grabbed, raw;
     bool seamless, auto_recapture, reenter, tracked;
@@ -242,10 +246,13 @@ static void wv_apply_ui_size(WinVkWindow *w)
     qemu_console_listener_set_refresh(&primary->dcl,
                                       size ? GUI_REFRESH_INTERVAL_DEFAULT : 500);
     /* Zero geometry disables the output in virtio-gpu. */
-    if (size) {
+    if (size && w->resize == DISPLAY_WIN32_VULKAN_RESIZE_HOST) {
         QemuUIInfo info = { .width = size >> 32, .height = (uint32_t)size };
 
-        qemu_console_set_ui_info(w->con, &info, true);
+        if (qemu_console_set_ui_info(w->con, &info, true) == 0) {
+            qemu_log_mask(LOG_GUEST_ERROR, "winq-vk: ui-info=%ux%u\n",
+                          info.width, info.height);
+        }
     }
 }
 
@@ -535,6 +542,64 @@ static void wv_flush_modifiers(WinVkWindow *w, HWND hwnd);
 
 #include "win32-vulkan-mouse.c.inc"
 
+/* PMv2 gives us the actual frame and caption at this window's DPI. */
+static RECT wv_fit_window(SIZE guest, RECT outer, RECT client, RECT work)
+{
+    int frame_w = (outer.right - outer.left) - (client.right - client.left);
+    int frame_h = (outer.bottom - outer.top) - (client.bottom - client.top);
+    int width = MIN(guest.cx, work.right - work.left - frame_w);
+    int height = MIN(guest.cy, work.bottom - work.top - frame_h);
+    RECT image = wv_image_rect(guest, width, height);
+    int x, y;
+
+    if (IsRectEmpty(&image)) {
+        return (RECT){ 0 };
+    }
+    width = image.right - image.left + frame_w;
+    height = image.bottom - image.top + frame_h;
+    x = CLAMP(outer.left, work.left, work.right - width);
+    y = CLAMP(outer.top, work.top, work.bottom - height);
+    return (RECT){ x, y, x + width, y + height };
+}
+
+enum { WV_RESIZE_TIMER = 1 };
+
+static void wv_resize_guest(WinVkWindow *w, HWND hwnd, bool settled)
+{
+    MONITORINFO mi = { .cbSize = sizeof(mi) };
+    SIZE guest = wv_guest_size(w);
+    RECT outer, client, target;
+
+    if (!w->native || w->resize != DISPLAY_WIN32_VULKAN_RESIZE_GUEST ||
+        guest.cx <= 0 || guest.cy <= 0 ||
+        (guest.cx == w->fitted_guest.cx && guest.cy == w->fitted_guest.cy) ||
+        w->fullscreen || IsZoomed(hwnd) || IsIconic(hwnd)) {
+        return;
+    }
+    /* Restart the same timer for transient modes. A return to the last
+     * stable guest size preserves any manual window adjustment. */
+    if (!settled && SetTimer(hwnd, WV_RESIZE_TIMER, 100, NULL)) {
+        return;
+    }
+    if (!GetWindowRect(hwnd, &outer) || !GetClientRect(hwnd, &client) ||
+        !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+                         &mi)) {
+        return;
+    }
+    target = wv_fit_window(guest, outer, client, mi.rcWork);
+    if (IsRectEmpty(&target)) {
+        return;
+    }
+    /* SetWindowPos can synchronously reenter WM_SIZE. */
+    w->fitted_guest = guest;
+    w->manual_size = false;
+    if (!EqualRect(&outer, &target)) {
+        SetWindowPos(hwnd, NULL, target.left, target.top,
+                     target.right - target.left, target.bottom - target.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
 /* Moving a borderless window between monitors need not change the DPI. */
 static void wv_align_fullscreen(HWND hwnd, const RECT *suggestion)
 {
@@ -567,6 +632,10 @@ static LRESULT CALLBACK wv_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         w = ((CREATESTRUCTW *)lp)->lpCreateParams;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)w);
         break;
+    case WM_SIZING:
+        w->fitted_guest = wv_guest_size(w);
+        w->manual_size = true;
+        break;
     case WM_SIZE: {
         RECT client;
         uint64_t size = 0;
@@ -581,6 +650,9 @@ static LRESULT CALLBACK wv_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         InterlockedExchange(&w->redraw, 1);
         wv_reclip(w, hwnd);
+        if (wp == SIZE_RESTORED) {
+            wv_resize_guest(w, hwnd, false);
+        }
         break;
     }
     case WM_PAINT:
@@ -601,6 +673,9 @@ static LRESULT CALLBACK wv_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_DPICHANGED: {
         RECT *r = (RECT *)lp;
 
+        if (!w->manual_size) {
+            w->fitted_guest = (SIZE){ 0 };
+        }
         if (w->fullscreen) {
             wv_align_fullscreen(hwnd, r);
         } else {
@@ -609,13 +684,22 @@ static LRESULT CALLBACK wv_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         InterlockedExchange(&w->redraw, 1);
         wv_reclip(w, hwnd);
+        wv_resize_guest(w, hwnd, false);
         return 0;
     }
-    case WM_APP + 3:
+    case WM_APP + 2:
         /* A different scanout aspect can move the bars without WM_SIZE. */
         w->tracked = false;
         wv_reclip(w, hwnd);
+        wv_resize_guest(w, hwnd, false);
         return 0;
+    case WM_TIMER:
+        if (wp == WV_RESIZE_TIMER) {
+            KillTimer(hwnd, WV_RESIZE_TIMER);
+            wv_resize_guest(w, hwnd, true);
+            return 0;
+        }
+        break;
     case WM_INPUT: {
         RAWINPUT data;
         UINT size = sizeof(data);
@@ -638,27 +722,6 @@ static LRESULT CALLBACK wv_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         /* The next FLUSH retires the surface before replacing this HWND. */
         ShowWindow(hwnd, SW_HIDE);
         return 0;
-    case WM_APP + 2: {
-        RECT client, outer;
-        MONITORINFO mi = { .cbSize = sizeof(mi) };
-        int width, height;
-
-        if (w->fullscreen || IsZoomed(hwnd) || IsIconic(hwnd) ||
-            !GetWindowRect(hwnd, &outer) || !GetClientRect(hwnd, &client) ||
-            !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
-            return 0;
-        }
-        width = wp + outer.right - outer.left - client.right;
-        height = lp + outer.bottom - outer.top - client.bottom;
-        if (width <= mi.rcWork.right - mi.rcWork.left &&
-            height <= mi.rcWork.bottom - mi.rcWork.top) {
-            SetWindowPos(hwnd, NULL,
-                         MIN(outer.left, mi.rcWork.right - width),
-                         MIN(outer.top, mi.rcWork.bottom - height),
-                         width, height, SWP_NOZORDER | SWP_NOACTIVATE);
-        }
-        return 0;
-    }
     case WM_APP + 1: {
         MONITORINFO mi = { .cbSize = sizeof(mi) };
         RECT *r = &mi.rcMonitor;
@@ -689,6 +752,7 @@ static LRESULT CALLBACK wv_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         SetWindowPos(hwnd, NULL, 0, 0, 0, 0,
                      SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE |
                      SWP_NOZORDER | SWP_NOACTIVATE);
+        wv_resize_guest(w, hwnd, false);
         return 0;
     }
     case WM_APP:
@@ -926,6 +990,7 @@ static bool wv_window(WinVk *s)
     w->refs = 2; /* one for QEMU, one for wv_pump */
     InitializeSRWLock(&w->cursor_lock);
     w->native = s == primary;
+    w->resize = s->resize;
     w->seamless = s->seamless;
     w->auto_recapture = s->auto_recapture;
     w->con = s->con;
@@ -1416,6 +1481,24 @@ static bool wv_acquire(WinVk *s, uint32_t *index, VkImage *dst)
     return true;
 }
 
+/* Publish the visible blit source, including a cached blob on restore.
+ * A disabled output's placeholder is not a guest mode change. */
+static void wv_publish_guest_size(WinVk *s, SIZE guest)
+{
+    uint64_t size = wv_pack_size(guest.cx, guest.cy);
+
+    if (guest.cx <= 0 || guest.cy <= 0 ||
+        size == qatomic_read(&s->window->guest_size) ||
+        (!s->tex && !s->blob && surface_is_placeholder(s->fb))) {
+        return;
+    }
+    qatomic_set(&s->window->guest_size, size);
+    qemu_log_mask(LOG_GUEST_ERROR, "winq-vk: %s scanout=%ldx%ld\n",
+                  s->blob ? "blob" : s->tex ? "gl" : "surface",
+                  guest.cx, guest.cy);
+    PostMessageW(s->hwnd, WM_APP + 2, 0, 0);
+}
+
 static bool wv_frame(WinVk *s, VkBuffer buffer,
                      const WinVkFrame *out)
 {
@@ -1539,12 +1622,7 @@ static bool wv_frame(WinVk *s, VkBuffer buffer,
                          blob ? "blob" : "surface", end, submit - start,
                          present - submit, wait - present, end - wait, status);
     if (dst && (status == VK_SUCCESS || status == VK_SUBOPTIMAL_KHR)) {
-        uint64_t size = wv_pack_size(guest.cx, guest.cy);
-
-        if (size != qatomic_read(&s->window->guest_size)) {
-            qatomic_set(&s->window->guest_size, size);
-            PostMessageW(s->hwnd, WM_APP + 3, 0, 0);
-        }
+        wv_publish_guest_size(s, guest);
     }
     if (status == VK_ERROR_OUT_OF_DATE_KHR || status == VK_SUBOPTIMAL_KHR ||
         (dst && status == VK_SUCCESS && s->suboptimal)) {
@@ -1923,11 +2001,6 @@ static void wv_texture(DisplayChangeListener *dcl, uint32_t id, bool top,
     WinVk *s = container_of(dcl, WinVk, dcl);
 
     s->blob = false;
-    if (!s->sized && w && h && w <= INT_MAX / 2 && h <= INT_MAX / 2) {
-        /* Start at 1:1. Subsequent scanout changes respect user resizing. */
-        PostMessageW(s->hwnd, WM_APP + 2, w, h);
-        s->sized = true;
-    }
     s->tex = id;
     s->top = top;
     s->x = x;
@@ -1980,7 +2053,8 @@ static void wv_refresh(DisplayChangeListener *dcl)
             wv_flush(dcl, 0, 0, s->w, s->h);
         }
     }
-    if (s->dirty && !s->tex && s->fb) {
+    /* A disabled GL scanout can leave the old fallback surface cached. */
+    if (s->dirty && !s->tex && s->fb && s->fb == qemu_console_surface(s->con)) {
         s->dirty = false;
         if (!wv_upload(s)) {
             error_report("winq-vk: surface upload failed");
@@ -2012,6 +2086,8 @@ static void wv_start(DisplayState *ds, DisplayOptions *opts)
     uint8_t uuid[16], *match = NULL;
 
     wv_set_dpi();
+    s->resize = opts->u.win32_vulkan.has_resize ?
+                opts->u.win32_vulkan.resize : DISPLAY_WIN32_VULKAN_RESIZE_GUEST;
     s->seamless = !opts->u.win32_vulkan.has_seamless ||
                   opts->u.win32_vulkan.seamless;
     s->auto_recapture = !opts->u.win32_vulkan.has_auto_recapture ||

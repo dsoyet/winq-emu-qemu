@@ -1428,8 +1428,26 @@
   'data'    : { '*grab-mod'   : 'HotKeyMod' } }
 
 ##
+# @DisplayWin32VulkanResize:
+#     Resize policy for the native Win32 Vulkan display.
+#
+# @guest: Fit the window to changes in the guest resolution.
+#
+# @host: Notify the guest of changes in the window's client size.
+#
+# @fixed: Keep the window size and guest resolution independent.
+#
+# Since: 11.2
+##
+{ 'enum': 'DisplayWin32VulkanResize',
+  'data': [ 'guest', 'host', 'fixed' ],
+  'if': 'CONFIG_WIN32_VULKAN' }
+
+##
 # @DisplayWin32Vulkan:
 #     Native Win32 Vulkan display options.
+#
+# @resize: Which side controls automatic resizing (default: guest).
 #
 # @seamless: Release the mouse at a windowed guest edge when the
 #     guest reports its cursor position (default: true).
@@ -1440,7 +1458,8 @@
 # Since: 11.2
 ##
 { 'struct': 'DisplayWin32Vulkan',
-  'data': { '*seamless': 'bool', '*auto-recapture': 'bool' },
+  'data': { '*resize': 'DisplayWin32VulkanResize',
+            '*seamless': 'bool', '*auto-recapture': 'bool' },
   'if': 'CONFIG_WIN32_VULKAN' }
 
 ##
@@ -1448,7 +1467,8 @@
 #     Display (user interface) type.
 #
 # @default: The default user interface, selecting from the first
-#     available of gtk, sdl, cocoa, and vnc.
+#     available of gtk, sdl, win32-vulkan (interactive desktops only),
+#     cocoa, and vnc.
 #
 # @none: No user interface or video output display.  The guest will
 #     still see an emulated graphics card, but its output will not be

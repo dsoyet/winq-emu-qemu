@@ -22,11 +22,11 @@ EOF
 export PKG_CONFIG_PATH="$(pwd -W)${PKG_CONFIG_PATH:+;$PKG_CONFIG_PATH}"
 
 if ! test -f build.ninja; then
-../release-src/configure --prefix=C:/QEMU --cc=gcc --cxx=g++ --target-list=x86_64-softmmu --enable-whpx --with-pkgversion=custom-win32-vulkan.5 --enable-libusb --enable-spice-protocol --disable-spice --enable-opengl --enable-virglrenderer --disable-sdl --disable-dbus-display --disable-curses --disable-vnc --enable-slirp --disable-docs --disable-plugins --disable-werror --disable-gtk --enable-tools --disable-guest-agent --disable-tcg --disable-debug-info >configure.log 2>&1 || { tail -20 configure.log; exit 1; }
+../release-src/configure --prefix=C:/QEMU --cc=gcc --cxx=g++ --target-list=x86_64-softmmu --enable-whpx --with-pkgversion=custom-win32-vulkan.6 --enable-libusb --enable-spice-protocol --disable-spice --enable-opengl --enable-virglrenderer --disable-sdl --disable-dbus-display --disable-curses --disable-vnc --enable-slirp --disable-docs --disable-plugins --disable-werror --disable-gtk --enable-tools --disable-guest-agent --disable-tcg --disable-debug-info >configure.log 2>&1 || { tail -20 configure.log; exit 1; }
 elif ! grep -qx 'libusb = enabled' meson-private/cmd_line.txt ||
      ! grep -qx 'spice_protocol = enabled' meson-private/cmd_line.txt ||
-     ! grep -Fqx 'pkgversion = custom-win32-vulkan.5' meson-private/cmd_line.txt; then
-    meson configure -Dlibusb=enabled -Dspice_protocol=enabled -Dspice=disabled -Dpkgversion=custom-win32-vulkan.5 .
+     ! grep -Fqx 'pkgversion = custom-win32-vulkan.6' meson-private/cmd_line.txt; then
+    meson configure -Dlibusb=enabled -Dspice_protocol=enabled -Dspice=disabled -Dpkgversion=custom-win32-vulkan.6 .
 fi
 ninja -j12 qemu-system-x86_64.exe qemu-img.exe qemu-io.exe >build.log 2>&1 || { tail -10 build.log; exit 1; }
 grep -q '^#define CONFIG_USB_LIBUSB' config-host.h || { echo 'Missing libusb support' >&2; exit 1; }

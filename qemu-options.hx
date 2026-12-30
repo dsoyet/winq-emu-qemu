@@ -2254,6 +2254,12 @@ DEF("display", HAS_ARG, QEMU_OPTION_display,
     "-display sdl[,gl=on|core|es|off][,grab-mod=<mod>][,show-cursor=on|off]\n"
     "            [,window-close=on|off]\n"
 #endif
+#if defined(CONFIG_WIN32_VULKAN)
+    "-display win32-vulkan[,resize=guest|host|fixed][,full-screen=on|off]\n"
+    "                     [,seamless=on|off][,auto-recapture=on|off]\n"
+    "                guest (default) fits the window to the guest resolution\n"
+    "                host notifies the guest, fixed disables auto-resizing\n"
+#endif
 #if defined(CONFIG_GTK)
     "-display gtk[,clipboard=on|off][,full-screen=on|off][,gl=on|off]\n"
     "            [,grab-on-hover=on|off][,show-tabs=on|off][,show-cursor=on|off]\n"
@@ -2284,6 +2290,8 @@ DEF("display", HAS_ARG, QEMU_OPTION_display,
             "\"-display gtk\"\n"
 #elif defined(CONFIG_SDL)
             "\"-display sdl\"\n"
+#elif defined(CONFIG_WIN32_VULKAN)
+            "\"-display win32-vulkan\" in interactive desktop sessions\n"
 #elif defined(CONFIG_COCOA)
             "\"-display cocoa\"\n"
 #elif defined(CONFIG_VNC)
@@ -2335,6 +2343,20 @@ SRST
         ``show-cursor=on|off`` :  Force showing the mouse cursor
 
         ``window-close=on|off`` : Allow to quit qemu with window close button
+
+    ``win32-vulkan``
+        Display video output in a native Win32 window using Vulkan.
+
+        ``resize=guest`` (default) fits the window to the guest resolution
+        when it changes, scaling down to fit the monitor's work area.
+        ``resize=host`` tells the guest the window's client size. The guest
+        driver decides whether to change resolution. ``resize=fixed`` keeps
+        the two sizes independent. All modes preserve the aspect ratio.
+
+        ``seamless=on`` (default) releases the mouse at the image edge when
+        the guest reports its cursor position in windowed mode. Use
+        ``seamless=off`` for manual release. Use ``auto-recapture=off`` to
+        require a click to recapture after an edge release.
 
     ``gtk``
         Display video output in a GTK window. This interface provides
