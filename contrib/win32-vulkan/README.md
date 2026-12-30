@@ -1,9 +1,9 @@
-# QEMU 11.2.0.7 for Windows x86_64
+# QEMU 11.2.0.8 for Windows x86_64
 
 Custom Win32 Vulkan distribution based on upstream QEMU v11.2.0
 (88504569ca0b866453260fbc01f7990bbbf40b47), Core V2.7 fork a1c87498d,
 and virglrenderer 1.3.0 (9a317a2718181d46a54cbb5544f87d5b1a2ec184).
-Packaging revision 7. Independent of the official Windows distribution.
+Packaging revision 8. Independent of the official Windows distribution.
 
 Install with `scoop install dev/qemu -g` or extract the entire ZIP into one
 directory. Keep share and DLLs beside the executables. Requires Windows x64
@@ -63,13 +63,36 @@ in the Windows guest, or use the optional M8 clipboard component in the
 [Buildroot fork](https://github.com/dsoyet/buildroot). Both use the virtio
 serial port. Host and guest applications may retain clipboard history.
 
-## Native desktop controls in 11.2.0.7
+## Native desktop controls in 11.2.0.8
 
+For a desktop VM, append the following devices to its configuration.
+If an xHCI controller already exists, use its bus for the tablet.
+
+```ini
+[device "xhci"]
+  driver = "qemu-xhci"
+
+[device "tablet"]
+  driver = "usb-tablet"
+  bus = "xhci.0"
+```
+
+Windows Server 2025 uses its built-in xHCI and HID drivers. No physical
+USB device or additional host driver is required. Keep the clipboard
+channel's `mouse` setting off. No devices are added to existing VMs
+automatically.
+
+* With the tablet active, move in and out freely. In .8, hovering over
+  the visible image updates the guest pointer even before the window
+  has keyboard focus. The first click goes to the guest. Dragging holds
+  mouse capture only until the last button is released.
+* Omit the two sections for PS/2 relative input, including applications
+  that need continuous relative motion. With both devices present, use
+  `info mice` and `mouse_set INDEX` in the QEMU monitor to switch.
 * With the default relative mouse, click the image once to grab it. The
-  first click stays on the host. Capture keeps the host pointer at the
-  grab point even if the guest last reported an edge. Move the mouse to
-  see the guest cursor at its actual position. Clicks go to that position.
-  Guest acceleration still applies. No USB tablet is required.
+  first click stays on the host. The first movement reveals the actual
+  guest cursor, which can still be near an edge. Subsequent clicks go
+  to that position. Guest acceleration still applies.
 * In a window, continue moving past an edge reported by the guest cursor
   to release. Move back inside the focused image to recapture. Use
   `-display win32-vulkan,auto-recapture=off` for click-only recapture or
@@ -137,7 +160,7 @@ device address or product ID. Physical Android testing is pending.
 
 ## Sources and rebuilding
 
-[Release and source archives](https://github.com/dsoyet/winq-emu-qemu/releases/tag/v11.2.0-win32-vulkan.7).
+[Release and source archives](https://github.com/dsoyet/winq-emu-qemu/releases/tag/v11.2.0-win32-vulkan.8).
 QEMU is GPL-2.0-only as a whole. See licenses for QEMU, virglrenderer,
 SeaBIOS, iPXE and DLL terms, and share/edk2-licenses.txt for EDK2.
 SeaBIOS supplies the VGA images. QEMU pc-bios/optionrom supplies the boot

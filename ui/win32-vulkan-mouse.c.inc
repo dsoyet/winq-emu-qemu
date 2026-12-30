@@ -125,8 +125,8 @@ static void wv_set_cursor(WinVkWindow *w, HWND hwnd)
         return;
     }
     image = wv_viewport(w, client.right, client.bottom);
-    if (w->running && GetFocus() == hwnd &&
-        (w->grabbed || (w->absolute && PtInRect(&image, p)))) {
+    if (w->running && ((w->absolute && PtInRect(&image, p)) ||
+                       (w->grabbed && GetFocus() == hwnd))) {
         /* The host grab point need not be the guest's click target. */
         SetCursor(w->visible && (w->absolute || w->tracked) ? w->sprite : NULL);
     } else {
@@ -336,9 +336,15 @@ static void wv_mouse(WinVkWindow *w, HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     bool wheel = msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL;
     bool down = msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN ||
                 msg == WM_MBUTTONDOWN || msg == WM_XBUTTONDOWN;
+    bool hover = msg == WM_MOUSEMOVE && !w->held &&
+                 !(wp & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON |
+                         MK_XBUTTON1 | MK_XBUTTON2));
     bool inside;
 
-    if (!w->running || GetFocus() != hwnd || IsIconic(hwnd)) {
+    /* Windows delivers hover before activation. Let the tablet track it
+     * without accepting background buttons, drags or wheel events. */
+    if (!w->running || IsIconic(hwnd) ||
+        (GetFocus() != hwnd && !(w->absolute && hover))) {
         return;
     }
     if (wheel) {
@@ -358,9 +364,7 @@ static void wv_mouse(WinVkWindow *w, HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 return;
             }
             wv_grab(w, hwnd, p);
-        } else if (w->reenter && msg == WM_MOUSEMOVE && inside &&
-                   !(wp & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON |
-                           MK_XBUTTON1 | MK_XBUTTON2)) &&
+        } else if (w->reenter && hover && inside &&
                    GetForegroundWindow() == hwnd) {
             /* Check live coordinates too, ignoring queued pre-warp motion
              * and tiny reversals at the boundary. */
