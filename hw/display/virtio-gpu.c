@@ -156,7 +156,10 @@ static void update_cursor(VirtIOGPU *g, struct virtio_gpu_update_cursor *cursor)
         s->cursor.pos.x = cursor->pos.x;
         s->cursor.pos.y = cursor->pos.y;
     }
-    qemu_console_set_mouse(s->con, cursor->pos.x, cursor->pos.y, cursor->resource_id);
+    /* MOVE_CURSOR supplies only the position. Visibility belongs to the
+     * last UPDATE_CURSOR, even when the move packet has a zero resource. */
+    qemu_console_set_mouse(s->con, cursor->pos.x, cursor->pos.y,
+                           s->cursor.resource_id != 0);
 }
 
 struct virtio_gpu_simple_resource *

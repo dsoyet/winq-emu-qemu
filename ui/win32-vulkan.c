@@ -28,6 +28,7 @@
 #include "qemu/main-loop.h"
 #include "ui/input.h"
 #include "ui/kbd-state.h"
+#include "standard-headers/linux/input-event-codes.h"
 
 #define WV_FUNCS(F) \
     F(GetDeviceProcAddr) F(MapMemory) F(UnmapMemory) F(CreateInstance) F(DestroyInstance) F(EnumeratePhysicalDevices) \
@@ -38,7 +39,8 @@
     F(AllocateMemory) F(FreeMemory) F(BindBufferMemory) F(CreateCommandPool) \
     F(DestroyCommandPool) F(AllocateCommandBuffers) F(ResetCommandPool) \
     F(BeginCommandBuffer) F(EndCommandBuffer) F(CmdPipelineBarrier) \
-    F(CmdCopyBufferToImage) F(CmdBlitImage) F(QueueSubmit) F(QueueWaitIdle) \
+    F(CmdCopyBufferToImage) F(CmdBlitImage) F(CmdClearColorImage) \
+    F(QueueSubmit) F(QueueWaitIdle) \
     F(CreateFence) F(DestroyFence) F(ResetFences) F(WaitForFences) \
     F(CreateSemaphore) F(DestroySemaphore) \
     F(CreateWin32SurfaceKHR) F(DestroySurfaceKHR) F(GetPhysicalDeviceSurfaceSupportKHR) \
@@ -78,6 +80,7 @@ struct WinVk {
     struct WinVkWindow *window;
     VkSurfaceKHR surface;
     VkSwapchainKHR swap;
+    bool suboptimal;
     VkExtent2D extent;
     VkImage *images;
     VkSemaphore *rendered;
@@ -127,8 +130,15 @@ typedef struct WinVkEvent {
     UINT msg;
     WPARAM wp;
     LPARAM lp;
-    RECT client;
+    RECT image;
+    bool absolute;
 } WinVkEvent;
+
+enum {
+    WV_MOUSE_MODE = WM_APP + 8,
+    WV_CURSOR,
+    WV_RESET_INPUT,
+};
 
 enum {
     WV_CLOSE_REQUEST = 1,
@@ -144,31 +154,106 @@ typedef struct WinVkWindow {
     WinVkEvent fifo[256];
     unsigned head, tail;
     bool overflow;
-    bool raw, native;
+    bool native;
     LONG redraw, close;
     DWORD pump_error;
 
+    /* DCL to HWND. Hold this lock only while swapping plain data. */
+    SRWLOCK cursor_lock;
+    QEMUCursor *pending_shape;
+    POINT pending_position;
+    bool pending_visible, cursor_posted;
+
+    uint64_t guest_size, client_size; /* atomic pairs of physical pixels */
+
     /* HWND thread only */
     bool teardown, fullscreen, raw_positioned, raw_virtual;
+    bool running, absolute, armed, grabbed, raw;
+    unsigned held;
+    RECT clip;
+    POINT anchor, position;
+    QEMUCursor *shape;
+    bool visible;
+    SIZE sprite_size;
+    HCURSOR sprite;
     HANDLE raw_device;
     POINT raw_point;
+    unsigned modifiers, pending_modifiers;
     WINDOWPLACEMENT restored;
 
     /* QEMU main loop only */
+    uint64_t last_client_size;
     QemuConsole *con;
     QKbdState *kbd;
     VMChangeStateEntry *vmstate;
+    Notifier mouse_mode;
     uint32_t buttons;
-    int x, y;
     int wheel_x, wheel_y;
-    bool positioned;
+    bool guest_absolute;
 } WinVkWindow;
+
+static uint64_t wv_pack_size(uint32_t width, uint32_t height)
+{
+    return (uint64_t)width << 32 | height;
+}
+
+static SIZE wv_guest_size(WinVkWindow *w)
+{
+    uint64_t size = qatomic_read(&w->guest_size);
+
+    return (SIZE){ size >> 32, (uint32_t)size };
+}
+
+/* Same half-open pixel bounds for the blit, input, clip and guest cursor. */
+static RECT wv_image_rect(SIZE guest, int width, int height)
+{
+    int x, y, cx = width, cy = height;
+
+    if (width <= 0 || height <= 0 || guest.cx <= 0 || guest.cy <= 0) {
+        return (RECT){ 0 };
+    }
+    if ((int64_t)width * guest.cy > (int64_t)height * guest.cx) {
+        cx = MAX(1, MulDiv(height, guest.cx, guest.cy));
+    } else {
+        cy = MAX(1, MulDiv(width, guest.cy, guest.cx));
+    }
+    x = (width - cx) / 2;
+    y = (height - cy) / 2;
+    return (RECT){ x, y, x + cx, y + cy };
+}
+
+static RECT wv_viewport(WinVkWindow *w, int width, int height)
+{
+    return wv_image_rect(wv_guest_size(w), width, height);
+}
+
+/* Geometry must survive input FIFO overflow and guest pause/resume. */
+static void wv_apply_ui_size(WinVkWindow *w)
+{
+    uint64_t size = qatomic_read(&w->client_size);
+
+    if (size == w->last_client_size || !primary || primary->window != w ||
+        !primary->dcl.ds) {
+        return;
+    }
+    w->last_client_size = size;
+    qemu_console_listener_set_refresh(&primary->dcl,
+                                      size ? GUI_REFRESH_INTERVAL_DEFAULT : 500);
+    /* Zero geometry disables the output in virtio-gpu. */
+    if (size) {
+        QemuUIInfo info = { .width = size >> 32, .height = (uint32_t)size };
+
+        qemu_console_set_ui_info(w->con, &info, true);
+    }
+}
 
 static void wv_unref_window(WinVkWindow *w)
 {
     if (!InterlockedDecrement(&w->refs)) {
         event_notifier_cleanup(&w->notify);
         CloseHandle(w->ready);
+        g_free(w->pending_shape);
+        g_free(w->shape);
         g_free(w);
     }
 }
@@ -179,21 +264,27 @@ static void wv_buttons(WinVkWindow *w, uint32_t state)
         [INPUT_BUTTON_LEFT] = MK_LBUTTON,
         [INPUT_BUTTON_MIDDLE] = MK_MBUTTON,
         [INPUT_BUTTON_RIGHT] = MK_RBUTTON,
+        [INPUT_BUTTON_SIDE] = MK_XBUTTON1,
+        [INPUT_BUTTON_EXTRA] = MK_XBUTTON2,
     };
 
     qemu_input_update_buttons(w->con, map, w->buttons, state);
     w->buttons = state;
 }
 
-static void wv_lift(WinVkWindow *w)
+static void wv_lift_mouse(WinVkWindow *w)
 {
-    qkbd_state_lift_all_keys(w->kbd);
     if (w->buttons) {
         wv_buttons(w, 0);
         qemu_input_event_sync();
     }
-    w->positioned = false;
     w->wheel_x = w->wheel_y = 0;
+}
+
+static void wv_lift(WinVkWindow *w)
+{
+    qkbd_state_lift_all_keys(w->kbd);
+    wv_lift_mouse(w);
 }
 
 static void wv_reset_input(WinVkWindow *w)
@@ -206,15 +297,28 @@ static void wv_reset_input(WinVkWindow *w)
     wv_lift(w);
 }
 
+static void wv_mouse_mode(Notifier *notifier, void *data)
+{
+    WinVkWindow *w = container_of(notifier, WinVkWindow, mouse_mode);
+
+    /* Handler activation may run on an I/O thread. */
+    event_notifier_set(&w->notify);
+}
+
 static void wv_vm_state(void *opaque, bool running, RunState state)
 {
-    if (running) {
+    WinVkWindow *w = opaque;
+    bool live = runstate_is_live(state);
+
+    if (live) {
         /*
          * Input is live again. Discard paused events before releasing
          * the keys and buttons the guest saw before the stop.
          */
-        wv_reset_input(opaque);
+        wv_reset_input(w);
     }
+    w->guest_absolute = qemu_input_is_absolute(w->con);
+    PostMessageW(w->hwnd, WV_MOUSE_MODE, live, w->guest_absolute);
 }
 
 static void wv_wheel(WinVkWindow *w, bool horizontal, int delta)
@@ -245,11 +349,12 @@ static void wv_drain(EventNotifier *notify)
     WinVkWindow *w = container_of(notify, WinVkWindow, notify);
     unsigned tail;
     LONG reason;
+    bool absolute;
 
     event_notifier_test_and_clear(notify);
     reason = InterlockedExchange(&w->close, 0);
     if (reason == WV_CLOSE_REQUEST) {
-        qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_UI);
+        qemu_system_powerdown_request();
     } else if (reason) {
         if (reason == WV_MESSAGE_ERROR) {
             error_report("winq-vk: GetMessageW failed (%lu)", w->pump_error);
@@ -263,21 +368,25 @@ static void wv_drain(EventNotifier *notify)
                                                EXIT_FAILURE);
         return;
     }
+    wv_apply_ui_size(w);
     if (!runstate_is_live(runstate_get())) {
         /* QEMU would drop releases while stopped. Keep our state intact. */
         return;
     }
+    absolute = qemu_input_is_absolute(w->con);
+    if (w->guest_absolute != absolute) {
+        wv_lift_mouse(w);
+        w->guest_absolute = absolute;
+        PostMessageW(w->hwnd, WV_MOUSE_MODE, true, w->guest_absolute);
+    }
     tail = qatomic_load_acquire(&w->tail);
     while (w->head != tail) {
         WinVkEvent e = w->fifo[w->head];
-        unsigned code;
-        uint32_t buttons;
-        int x = (short)LOWORD(e.lp), y = (short)HIWORD(e.lp);
 
         qatomic_store_release(&w->head, (w->head + 1) % ARRAY_SIZE(w->fifo));
         switch (e.msg) {
         case WM_INPUT:
-            if (!qemu_input_is_absolute(w->con)) {
+            if (!w->guest_absolute) {
                 qemu_input_queue_rel(w->con, INPUT_AXIS_X, (int)e.wp);
                 qemu_input_queue_rel(w->con, INPUT_AXIS_Y, (int)e.lp);
             }
@@ -286,51 +395,61 @@ static void wv_drain(EventNotifier *notify)
             wv_lift(w);
             continue;
         case WM_CAPTURECHANGED:
-            wv_buttons(w, 0);
-            break;
+            wv_lift_mouse(w);
+            continue;
         case WM_KEYDOWN:
+            /* A held key must not restart after losing focus or pausing. */
+            if ((HIWORD(e.lp) & KF_REPEAT) &&
+                !qkbd_state_key_get(w->kbd, e.wp)) {
+                continue;
+            }
+            /* Ctrl+Alt+End sends one Delete stroke, even if End repeats. */
+            if (e.wp == KEY_END &&
+                qkbd_state_modifier_get(w->kbd, QKBD_MOD_CTRL) &&
+                (qkbd_state_modifier_get(w->kbd, QKBD_MOD_ALT) ||
+                 qkbd_state_modifier_get(w->kbd, QKBD_MOD_ALTGR))) {
+                if (!(HIWORD(e.lp) & KF_REPEAT) &&
+                    !qkbd_state_key_get(w->kbd, KEY_DELETE)) {
+                    qkbd_state_key_event(w->kbd, KEY_DELETE, true);
+                    qkbd_state_key_event(w->kbd, KEY_DELETE, false);
+                }
+                continue;
+            }
+            /* Windows may combine typematic repeats into one message. */
+            for (unsigned i = 0; i < CLAMP(LOWORD(e.lp), 1, ARRAY_SIZE(w->fifo)); i++) {
+                qkbd_state_key_event(w->kbd, e.wp, true);
+            }
+            continue;
         case WM_KEYUP:
-        case WM_SYSKEYDOWN:
-        case WM_SYSKEYUP:
-            /* Pause and Num Lock share scan code 0x45 on Windows. */
-            if (e.wp == VK_PAUSE || e.wp == VK_NUMLOCK) {
-                code = qemu_input_map_win32_to_linux[e.wp];
-            } else {
-                code = (HIWORD(e.lp) & 0x7f) | ((e.lp & (1 << 24)) ? 0x80 : 0);
-                code = qemu_input_key_number_to_linux(code);
+            /* Windows can report Print Screen only on release. */
+            if (e.wp == KEY_SYSRQ && !qkbd_state_key_get(w->kbd, e.wp)) {
+                qkbd_state_key_event(w->kbd, e.wp, true);
             }
-            if (code) {
-                qkbd_state_key_event(w->kbd, code,
-                                     e.msg == WM_KEYDOWN || e.msg == WM_SYSKEYDOWN);
-            }
+            qkbd_state_key_event(w->kbd, e.wp, false);
             continue;
         case WM_MOUSEWHEEL:
         case WM_MOUSEHWHEEL:
-            wv_wheel(w, e.msg == WM_MOUSEHWHEEL, GET_WHEEL_DELTA_WPARAM(e.wp));
+            if (e.absolute == w->guest_absolute) {
+                wv_wheel(w, e.msg == WM_MOUSEHWHEEL,
+                         GET_WHEEL_DELTA_WPARAM(e.wp));
+            }
             continue;
-        default:
-            if (qemu_input_is_absolute(w->con)) {
-                int xmax = MAX(e.client.right - 1, 1);
-                int ymax = MAX(e.client.bottom - 1, 1);
-                qemu_input_queue_abs(w->con, INPUT_AXIS_X, CLAMP(x, 0, xmax), 0, xmax);
-                qemu_input_queue_abs(w->con, INPUT_AXIS_Y, CLAMP(y, 0, ymax), 0, ymax);
-            } else if (!w->raw && w->positioned) {
-                qemu_input_queue_rel(w->con, INPUT_AXIS_X, x - w->x);
-                qemu_input_queue_rel(w->con, INPUT_AXIS_Y, y - w->y);
+        case WM_MOUSEMOVE:
+            if (e.absolute != w->guest_absolute) {
+                continue;
             }
-            w->x = x;
-            w->y = y;
-            w->positioned = true;
-            /* Only a fresh down can reassert a button after capture loss. */
-            buttons = w->buttons;
-            if (e.msg == WM_LBUTTONDOWN) {
-                buttons |= MK_LBUTTON;
-            } else if (e.msg == WM_MBUTTONDOWN) {
-                buttons |= MK_MBUTTON;
-            } else if (e.msg == WM_RBUTTONDOWN) {
-                buttons |= MK_RBUTTON;
+            if (e.absolute && !IsRectEmpty(&e.image)) {
+                int x = (short)LOWORD(e.lp) - e.image.left;
+                int y = (short)HIWORD(e.lp) - e.image.top;
+                int xmax = e.image.right - e.image.left - 1;
+                int ymax = e.image.bottom - e.image.top - 1;
+
+                qemu_input_queue_abs(w->con, INPUT_AXIS_X,
+                                     CLAMP(x, 0, xmax), 0, xmax);
+                qemu_input_queue_abs(w->con, INPUT_AXIS_Y,
+                                     CLAMP(y, 0, ymax), 0, ymax);
             }
-            wv_buttons(w, buttons & LOWORD(e.wp));
+            wv_buttons(w, e.wp);
             break;
         }
         qemu_input_event_sync();
@@ -341,16 +460,29 @@ static void wv_drain(EventNotifier *notify)
     }
 }
 
+static RECT wv_mouse_rect(WinVkWindow *w, HWND hwnd)
+{
+    RECT r = { 0 };
+
+    GetClientRect(hwnd, &r);
+    return wv_viewport(w, r.right, r.bottom);
+}
+
 static void wv_post(WinVkWindow *w, HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     unsigned next = (w->tail + 1) % ARRAY_SIZE(w->fifo);
 
     if (next == qatomic_load_acquire(&w->head)) {
-        qatomic_set(&w->overflow, true);
+        if (!qatomic_xchg(&w->overflow, true)) {
+            PostMessageW(hwnd, WV_RESET_INPUT, 0, 0);
+        }
     } else {
         WinVkEvent *e = &w->fifo[w->tail];
         *e = (WinVkEvent){ .msg = msg, .wp = wp, .lp = lp };
-        GetClientRect(hwnd, &e->client);
+        e->absolute = w->absolute;
+        if (w->absolute && msg == WM_MOUSEMOVE) {
+            e->image = wv_mouse_rect(w, hwnd);
+        }
         qatomic_store_release(&w->tail, next);
     }
     event_notifier_set(&w->notify);
@@ -394,6 +526,31 @@ static void wv_raw_motion(WinVkWindow *w, HWND hwnd, const RAWINPUT *data)
     }
 }
 
+static void wv_reset_keys(WinVkWindow *w);
+static void wv_flush_modifiers(WinVkWindow *w, HWND hwnd);
+
+#include "win32-vulkan-mouse.c.inc"
+
+/* Moving a borderless window between monitors need not change the DPI. */
+static void wv_align_fullscreen(HWND hwnd, const RECT *suggestion)
+{
+    MONITORINFO mi = { .cbSize = sizeof(mi) };
+    RECT outer, *r = &mi.rcMonitor;
+    HMONITOR monitor;
+
+    if (IsIconic(hwnd) || !GetWindowRect(hwnd, &outer)) {
+        return;
+    }
+    monitor = MonitorFromRect(suggestion ? suggestion : &outer,
+                              MONITOR_DEFAULTTONEAREST);
+    if (GetMonitorInfoW(monitor, &mi) && !EqualRect(&outer, r)) {
+        SetWindowPos(hwnd, NULL, r->left, r->top, r->right - r->left,
+                     r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+#include "win32-vulkan-keyboard.c.inc"
+
 static LRESULT CALLBACK wv_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     WinVkWindow *w = (WinVkWindow *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
@@ -406,22 +563,59 @@ static LRESULT CALLBACK wv_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         w = ((CREATESTRUCTW *)lp)->lpCreateParams;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)w);
         break;
-    case WM_SIZE:
+    case WM_SIZE: {
+        RECT client;
+        uint64_t size = 0;
+
+        if (wp != SIZE_MINIMIZED && GetClientRect(hwnd, &client) &&
+            client.right > 0 && client.bottom > 0) {
+            size = wv_pack_size(client.right, client.bottom);
+        }
+        if (w->native && size != qatomic_read(&w->client_size)) {
+            qatomic_set(&w->client_size, size);
+            event_notifier_set(&w->notify);
+        }
         InterlockedExchange(&w->redraw, 1);
+        wv_reclip(w, hwnd);
+        break;
+    }
+    case WM_PAINT:
+        if (GetUpdateRect(hwnd, NULL, FALSE)) {
+            InterlockedExchange(&w->redraw, 1);
+        }
         break;
     case WM_DISPLAYCHANGE:
         w->raw_positioned = false;
+        InterlockedExchange(&w->redraw, 1);
+        /* fall through */
+    case WM_MOVE:
+        if (w->fullscreen) {
+            wv_align_fullscreen(hwnd, NULL);
+        }
+        wv_reclip(w, hwnd);
         break;
     case WM_DPICHANGED: {
         RECT *r = (RECT *)lp;
-        SetWindowPos(hwnd, NULL, r->left, r->top, r->right - r->left,
-                     r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+
+        if (w->fullscreen) {
+            wv_align_fullscreen(hwnd, r);
+        } else {
+            SetWindowPos(hwnd, NULL, r->left, r->top, r->right - r->left,
+                         r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        InterlockedExchange(&w->redraw, 1);
+        wv_reclip(w, hwnd);
         return 0;
     }
+    case WM_APP + 3:
+        /* A different scanout aspect can move the bars without WM_SIZE. */
+        wv_reclip(w, hwnd);
+        return 0;
     case WM_INPUT: {
         RAWINPUT data;
         UINT size = sizeof(data);
-        if (GetFocus() == hwnd &&
+        if (w->grabbed && w->raw && GetFocus() == hwnd &&
+            GET_RAWINPUT_CODE_WPARAM(wp) == RIM_INPUT &&
             GetRawInputData((HRAWINPUT)lp, RID_INPUT, &data, &size,
                             sizeof(data.header)) == sizeof(data) &&
             data.header.dwType == RIM_TYPEMOUSE) {
@@ -431,6 +625,7 @@ static LRESULT CALLBACK wv_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     case WM_CLOSE:
         if (w->native) {
+            wv_reset_host(w, hwnd);
             InterlockedCompareExchange(&w->close, WV_CLOSE_REQUEST, 0);
             event_notifier_set(&w->notify);
             return 0;
@@ -464,27 +659,30 @@ static LRESULT CALLBACK wv_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         RECT *r = &mi.rcMonitor;
         HMONITOR monitor;
 
+        if (IsIconic(hwnd)) {
+            return 0;
+        }
         if (!w->fullscreen) {
             monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
             w->restored.length = sizeof(w->restored);
             if (!GetWindowPlacement(hwnd, &w->restored) ||
-                !GetMonitorInfoW(monitor, &mi)) {
+                !GetMonitorInfoW(monitor, &mi) ||
+                !SetWindowLongPtrW(hwnd, GWL_STYLE, WS_VISIBLE | WS_POPUP)) {
                 return 0;
             }
             w->fullscreen = true;
-            SetWindowLongPtrW(hwnd, GWL_STYLE, WS_VISIBLE | WS_POPUP);
-            SetWindowPos(hwnd, HWND_TOP, r->left, r->top, r->right - r->left,
-                         r->bottom - r->top, SWP_FRAMECHANGED);
-        } else {
-            w->fullscreen = false;
-            SetWindowLongPtrW(hwnd, GWL_STYLE,
-                              WS_VISIBLE | WS_OVERLAPPEDWINDOW);
-            /* Restore both the show state and the normal window bounds. */
-            SetWindowPlacement(hwnd, &w->restored);
-            SetWindowPos(hwnd, NULL, 0, 0, 0, 0,
-                         SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE |
-                         SWP_NOZORDER | SWP_NOACTIVATE);
+            if (SetWindowPos(hwnd, HWND_TOP, r->left, r->top, r->right - r->left,
+                             r->bottom - r->top, SWP_FRAMECHANGED)) {
+                return 0;
+            }
         }
+        w->fullscreen = false;
+        SetWindowLongPtrW(hwnd, GWL_STYLE, WS_VISIBLE | WS_OVERLAPPEDWINDOW);
+        /* Restore both the show state and the normal window bounds. */
+        SetWindowPlacement(hwnd, &w->restored);
+        SetWindowPos(hwnd, NULL, 0, 0, 0, 0,
+                     SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE |
+                     SWP_NOZORDER | SWP_NOACTIVATE);
         return 0;
     }
     case WM_APP:
@@ -492,51 +690,59 @@ static LRESULT CALLBACK wv_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
+        wv_reset_host(w, hwnd);
+        wv_drop_sprite(w);
         PostQuitMessage(0);
         return 0;
+    case WV_MOUSE_MODE:
+        w->running = wp;
+        if (!w->running) {
+            wv_reset_host(w, hwnd);
+        } else if (w->absolute != lp) {
+            wv_ungrab(w, hwnd);
+        }
+        w->absolute = lp;
+        wv_set_cursor(w, hwnd);
+        return 0;
+    case WV_CURSOR:
+        wv_apply_cursor(w, hwnd);
+        return 0;
+    case WV_RESET_INPUT:
+    case WM_KILLFOCUS:
+        wv_reset_host(w, hwnd);
+        return 0;
+    case WM_SETFOCUS:
+        wv_set_cursor(w, hwnd);
+        break;
+    case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT) {
+            wv_set_cursor(w, hwnd);
+            return TRUE;
+        }
+        break;
+    case WM_CAPTURECHANGED:
+    case WM_CANCELMODE:
+        wv_ungrab(w, hwnd);
+        break;
     case WM_LBUTTONDOWN:
     case WM_MBUTTONDOWN:
     case WM_RBUTTONDOWN:
-        SetCapture(hwnd);
-        wv_post(w, hwnd, msg, wp, lp);
-        return 0;
     case WM_LBUTTONUP:
     case WM_MBUTTONUP:
     case WM_RBUTTONUP:
-        wv_post(w, hwnd, msg, wp, lp);
-        if (GetCapture() == hwnd &&
-            !(wp & (MK_LBUTTON | MK_MBUTTON | MK_RBUTTON))) {
-            ReleaseCapture();
-        }
-        return 0;
-    case WM_KILLFOCUS:
-        w->raw_positioned = false;
-        if (GetCapture() == hwnd) {
-            ReleaseCapture();
-        }
-        /* fall through */
-    case WM_CAPTURECHANGED:
-        wv_post(w, hwnd, msg, 0, 0);
-        return 0;
-    case WM_SYSKEYDOWN:
-        if (wp == VK_RETURN && (lp & (1 << 29))) {
-            if (!(lp & (1 << 30))) {
-                PostMessageW(hwnd, WM_APP + 1, 0, 0);
-            }
-            return 0;
-        }
-        if (wp == VK_F4 || wp == VK_TAB) {
-            break; /* retain host Alt+F4 */
-        }
-        /* fall through */
-    case WM_SYSKEYUP:
-        /* QKbdState only forwards releases for keys the guest received. */
-    case WM_KEYDOWN:
-    case WM_KEYUP:
+    case WM_XBUTTONDOWN:
+    case WM_XBUTTONUP:
     case WM_MOUSEMOVE:
     case WM_MOUSEWHEEL:
     case WM_MOUSEHWHEEL:
-        wv_post(w, hwnd, msg, wp, lp);
+        wv_mouse(w, hwnd, msg, wp, lp);
+        return msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP;
+    case WM_SYSKEYDOWN:
+    case WM_SYSKEYUP:
+    case WM_KEYDOWN:
+    case WM_KEYUP:
+        return wv_key(w, hwnd, msg, wp, lp);
+    case WM_SYSCHAR:
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
@@ -584,10 +790,6 @@ static DWORD WINAPI wv_pump(void *opaque)
         SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)wc.hIcon);
         SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)wc.hIconSm);
     }
-    if (hwnd && w->native) {
-        RAWINPUTDEVICE mouse = { 1, 2, 0, hwnd };
-        w->raw = RegisterRawInputDevices(&mouse, 1, sizeof(mouse));
-    }
     w->hwnd = hwnd;
     if (InterlockedExchange(&w->complete, 1)) {
         /* Creator timed out before this window became ready. */
@@ -614,6 +816,8 @@ static DWORD WINAPI wv_pump(void *opaque)
                     w->pump_error = GetLastError();
                     reason = WV_MESSAGE_ERROR;
                 }
+                w->running = false;
+                wv_reset_host(w, hwnd);
                 InterlockedExchange(&w->close, reason);
                 event_notifier_set(&w->notify);
                 /* A live WSI surface still needs its HWND until WM_APP. */
@@ -648,6 +852,10 @@ static void wv_drop_swap(WinVk *s)
 static void wv_drop_window(WinVk *s)
 {
     if (s->window) {
+        if (s->window->mouse_mode.notify) {
+            qemu_remove_mouse_mode_change_notifier(&s->window->mouse_mode);
+            PostMessageW(s->hwnd, WV_MOUSE_MODE, false, false);
+        }
         qemu_del_vm_change_state_handler(s->window->vmstate);
         event_notifier_set_handler(&s->window->notify, NULL);
         if (runstate_is_live(runstate_get())) {
@@ -710,6 +918,7 @@ static bool wv_window(WinVk *s)
         return false;
     }
     w->refs = 2; /* one for QEMU, one for wv_pump */
+    InitializeSRWLock(&w->cursor_lock);
     w->native = s == primary;
     w->con = s->con;
     w->kbd = qkbd_state_init(w->con);
@@ -731,6 +940,9 @@ static bool wv_window(WinVk *s)
     }
     /* Deliver releases after qdev has resumed the input devices. */
     w->vmstate = qemu_add_vm_change_state_handler_prio(wv_vm_state, w, INT_MAX);
+    w->mouse_mode.notify = wv_mouse_mode;
+    qemu_add_mouse_mode_change_notifier(&w->mouse_mode);
+    wv_vm_state(w, runstate_is_running(), runstate_get());
     return true;
 }
 
@@ -1190,6 +1402,7 @@ static bool wv_acquire(WinVk *s, uint32_t *index, VkImage *dst)
     if (status != VK_SUBOPTIMAL_KHR) {
         WV_CHECK(status);
     }
+    s->suboptimal = status == VK_SUBOPTIMAL_KHR;
     WV_CHECK(s->WaitForFences(s->dev, 1, &s->acquired, VK_TRUE, UINT64_MAX));
     *dst = s->images[*index];
     return true;
@@ -1208,6 +1421,7 @@ static bool wv_frame(WinVk *s, VkBuffer buffer,
     uint32_t i = 0;
     VkResult status = VK_SUCCESS;
     VkImage dst = NULL;
+    SIZE guest = { 0 };
     bool gl = !buffer && out;
     bool blob = buffer && buffer != s->upload.vk_buffer;
     int64_t start = g_get_monotonic_time(), submit, present, wait, end;
@@ -1258,17 +1472,30 @@ static bool wv_frame(WinVk *s, VkBuffer buffer,
                    VK_ACCESS_TRANSFER_READ_BIT);
     }
     if (dst) {
+        RECT view;
+
+        guest = (SIZE){ gl ? out->width : s->width,
+                        gl ? out->height : s->height };
+        view = wv_image_rect(guest, s->extent.width, s->extent.height);
         wv_barrier(s, dst, VK_IMAGE_LAYOUT_UNDEFINED,
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
                    VK_ACCESS_TRANSFER_WRITE_BIT);
+        if (view.right != s->extent.width || view.bottom != s->extent.height) {
+            s->CmdClearColorImage(s->cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                &(VkClearColorValue){ .float32 = { 0, 0, 0, 1 } }, 1,
+                &(VkImageSubresourceRange){ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
+            wv_barrier(s, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        }
         s->CmdBlitImage(s->cmd, gl ? s->shared : s->staging,
                         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                         dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
             &(VkImageBlit) {
                 .srcSubresource = layer, .dstSubresource = layer,
-                .srcOffsets[1] = { gl ? out->width : s->width,
-                                   gl ? out->height : s->height, 1 },
-                .dstOffsets[1] = { s->extent.width, s->extent.height, 1 },
+                .srcOffsets[1] = { guest.cx, guest.cy, 1 },
+                .dstOffsets[0] = { view.left, view.top, 0 },
+                .dstOffsets[1] = { view.right, view.bottom, 1 },
             }, VK_FILTER_NEAREST);
         wv_barrier(s, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
@@ -1303,7 +1530,16 @@ static bool wv_frame(WinVk *s, VkBuffer buffer,
     trace_win32_vk_frame(!dst ? "cache" : !out ? "redraw" : gl ? "gl" :
                          blob ? "blob" : "surface", end, submit - start,
                          present - submit, wait - present, end - wait, status);
-    if (status == VK_ERROR_OUT_OF_DATE_KHR || status == VK_SUBOPTIMAL_KHR) {
+    if (dst && (status == VK_SUCCESS || status == VK_SUBOPTIMAL_KHR)) {
+        uint64_t size = wv_pack_size(guest.cx, guest.cy);
+
+        if (size != qatomic_read(&s->window->guest_size)) {
+            qatomic_set(&s->window->guest_size, size);
+            PostMessageW(s->hwnd, WM_APP + 3, 0, 0);
+        }
+    }
+    if (status == VK_ERROR_OUT_OF_DATE_KHR || status == VK_SUBOPTIMAL_KHR ||
+        (dst && status == VK_SUCCESS && s->suboptimal)) {
         wv_drop_swap(s);
         InterlockedExchange(&s->window->redraw, 1);
     } else {
@@ -1750,6 +1986,8 @@ static const DisplayChangeListenerOps wv_ops = {
     .dpy_refresh = wv_refresh,
     .dpy_gfx_update = wv_update,
     .dpy_gfx_switch = wv_switch,
+    .dpy_mouse_set = wv_mouse_set,
+    .dpy_cursor_define = wv_cursor_define,
     .dpy_gl_scanout_disable = wv_disable,
     .dpy_gl_scanout_texture = wv_texture,
     .dpy_gl_update = wv_flush,
@@ -1800,6 +2038,7 @@ static void wv_start(DisplayState *ds, DisplayOptions *opts)
         exit(1);
     }
     qemu_console_register_listener(s->con, &s->dcl, &wv_ops);
+    wv_apply_ui_size(s->window);
     qemu_console_set_window_id(s->con, (uintptr_t)s->hwnd);
     if (opts->full_screen) {
         PostMessageW(s->hwnd, WM_APP + 1, 0, 0);
