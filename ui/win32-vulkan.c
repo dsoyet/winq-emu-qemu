@@ -130,6 +130,7 @@ struct WinVk {
  * console pointers cross the FIFO. A stalled window can outlive the GPU. */
 typedef struct WinVkEvent {
     UINT msg;
+    unsigned grab_id;
     WPARAM wp;
     LPARAM lp;
     RECT image;
@@ -165,6 +166,7 @@ typedef struct WinVkWindow {
     SRWLOCK cursor_lock;
     QEMUCursor *pending_shape;
     POINT pending_position;
+    unsigned pending_grab;
     bool pending_visible, cursor_posted, pending_motion;
 
     uint64_t guest_size, client_size; /* atomic pairs of physical pixels */
@@ -175,6 +177,8 @@ typedef struct WinVkWindow {
     bool teardown, fullscreen, raw_positioned, raw_virtual;
     bool running, absolute, armed, grabbed, raw;
     bool seamless, auto_recapture, reenter, tracked;
+    unsigned grab_id;
+    DWORD grab_time;
     unsigned held;
     RECT clip;
     POINT anchor, position;
@@ -188,6 +192,7 @@ typedef struct WinVkWindow {
     WINDOWPLACEMENT restored;
 
     /* QEMU main loop only */
+    unsigned motion_grab; /* grab that sent the last relative input */
     uint64_t last_client_size;
     QemuConsole *con;
     QKbdState *kbd;
@@ -396,6 +401,7 @@ static void wv_drain(EventNotifier *notify)
         switch (e.msg) {
         case WM_INPUT:
             if (!w->guest_absolute) {
+                w->motion_grab = e.grab_id;
                 qemu_input_queue_rel(w->con, INPUT_AXIS_X, (int)e.wp);
                 qemu_input_queue_rel(w->con, INPUT_AXIS_Y, (int)e.lp);
             }
@@ -488,6 +494,7 @@ static void wv_post(WinVkWindow *w, HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     } else {
         WinVkEvent *e = &w->fifo[w->tail];
         *e = (WinVkEvent){ .msg = msg, .wp = wp, .lp = lp };
+        e->grab_id = w->grab_id;
         e->absolute = w->absolute;
         if (w->absolute && msg == WM_MOUSEMOVE) {
             e->image = wv_mouse_rect(w, hwnd);
@@ -503,11 +510,25 @@ static void wv_post(WinVkWindow *w, HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
  */
 static void wv_relative(WinVkWindow *w, HWND hwnd, int dx, int dy);
 
+/* Drop messages queued up to and including the grab, as SDL does for a
+ * warp. Stop comparing ticks once the input queue has crossed the boundary. */
+static bool wv_new_motion(WinVkWindow *w)
+{
+    if (w->grab_time && (LONG)(GetMessageTime() - w->grab_time) <= 0) {
+        return false;
+    }
+    w->grab_time = 0;
+    return true;
+}
+
 static void wv_raw_motion(WinVkWindow *w, HWND hwnd, const RAWINPUT *data)
 {
     const RAWMOUSE *mouse = &data->data.mouse;
     int dx = mouse->lLastX, dy = mouse->lLastY;
 
+    if (!wv_new_motion(w)) {
+        return;
+    }
     if (mouse->usFlags & MOUSE_MOVE_ABSOLUTE) {
         bool virt = mouse->usFlags & MOUSE_VIRTUAL_DESKTOP;
         int width = GetSystemMetrics(virt ? SM_CXVIRTUALSCREEN : SM_CXSCREEN);
@@ -517,7 +538,15 @@ static void wv_raw_motion(WinVkWindow *w, HWND hwnd, const RAWINPUT *data)
             MulDiv(dy, height - 1, USHRT_MAX),
         };
 
-        /* The desktop origin cancels when subtracting successive points. */
+        if (virt) {
+            point.x += GetSystemMetrics(SM_XVIRTUALSCREEN);
+            point.y += GetSystemMetrics(SM_YVIRTUALSCREEN);
+        }
+        /* A remote absolute device can echo the new clip position. */
+        if (point.x == w->anchor.x && point.y == w->anchor.y) {
+            w->raw_positioned = false;
+            return;
+        }
         if (w->raw_positioned && data->header.hDevice == w->raw_device &&
             virt == w->raw_virtual) {
             dx = point.x - w->raw_point.x;
@@ -689,6 +718,7 @@ static LRESULT CALLBACK wv_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     case WM_APP + 2:
         /* A different scanout aspect can move the bars without WM_SIZE. */
+        w->grab_id++;
         w->tracked = false;
         wv_reclip(w, hwnd);
         wv_resize_guest(w, hwnd, false);

@@ -1,9 +1,9 @@
-# QEMU 11.2.0.6 for Windows x86_64
+# QEMU 11.2.0.7 for Windows x86_64
 
 Custom Win32 Vulkan distribution based on upstream QEMU v11.2.0
 (88504569ca0b866453260fbc01f7990bbbf40b47), Core V2.7 fork a1c87498d,
 and virglrenderer 1.3.0 (9a317a2718181d46a54cbb5544f87d5b1a2ec184).
-Packaging revision 6. Independent of the official Windows distribution.
+Packaging revision 7. Independent of the official Windows distribution.
 
 Install with `scoop install dev/qemu -g` or extract the entire ZIP into one
 directory. Keep share and DLLs beside the executables. Requires Windows x64
@@ -63,12 +63,13 @@ in the Windows guest, or use the optional M8 clipboard component in the
 [Buildroot fork](https://github.com/dsoyet/buildroot). Both use the virtio
 serial port. Host and guest applications may retain clipboard history.
 
-## Native desktop controls in 11.2.0.6
+## Native desktop controls in 11.2.0.7
 
 * With the default relative mouse, click the image once to grab it. The
-  first click stays on the host. Use Ctrl+Alt and release both keys to
-  ungrab. A relative device sends motion, so guest acceleration still
-  applies. No USB tablet is required.
+  first click stays on the host. Capture keeps the host pointer at the
+  grab point even if the guest last reported an edge. Move the mouse to
+  see the guest cursor at its actual position. Clicks go to that position.
+  Guest acceleration still applies. No USB tablet is required.
 * In a window, continue moving past an edge reported by the guest cursor
   to release. Move back inside the focused image to recapture. Use
   `-display win32-vulkan,auto-recapture=off` for click-only recapture or
@@ -136,7 +137,7 @@ device address or product ID. Physical Android testing is pending.
 
 ## Sources and rebuilding
 
-[Release and source archives](https://github.com/dsoyet/winq-emu-qemu/releases/tag/v11.2.0-win32-vulkan.6).
+[Release and source archives](https://github.com/dsoyet/winq-emu-qemu/releases/tag/v11.2.0-win32-vulkan.7).
 QEMU is GPL-2.0-only as a whole. See licenses for QEMU, virglrenderer,
 SeaBIOS, iPXE and DLL terms, and share/edk2-licenses.txt for EDK2.
 SeaBIOS supplies the VGA images. QEMU pc-bios/optionrom supplies the boot

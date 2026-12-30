@@ -38,6 +38,7 @@ static void wv_mouse_set(DisplayChangeListener *dcl, int x, int y, bool on)
 
     AcquireSRWLockExclusive(&w->cursor_lock);
     w->pending_position = (POINT){ x, y };
+    w->pending_grab = w->motion_grab;
     w->pending_visible = on;
     w->pending_motion = true;
     wv_publish_cursor(w);
@@ -126,7 +127,8 @@ static void wv_set_cursor(WinVkWindow *w, HWND hwnd)
     image = wv_viewport(w, client.right, client.bottom);
     if (w->running && GetFocus() == hwnd &&
         (w->grabbed || (w->absolute && PtInRect(&image, p)))) {
-        SetCursor(w->visible ? w->sprite : NULL);
+        /* The host grab point need not be the guest's click target. */
+        SetCursor(w->visible && (w->absolute || w->tracked) ? w->sprite : NULL);
     } else {
         SetCursor(LoadCursor(NULL, IDC_ARROW));
     }
@@ -141,6 +143,7 @@ static void wv_ungrab(WinVkWindow *w, HWND hwnd)
         return;
     }
     w->grabbed = w->armed = w->raw_positioned = false;
+    w->tracked = false;
     w->held = 0;
     if (w->raw) {
         RAWINPUTDEVICE mouse = { 1, 2, RIDEV_REMOVE, NULL };
@@ -189,16 +192,20 @@ static void wv_reclip(WinVkWindow *w, HWND hwnd)
             return;
         }
         MapWindowPoints(hwnd, NULL, (POINT *)&clip, 2);
-        if (w->visible) {
-            p.x = clip.left + MulDiv(CLAMP(w->position.x, 0, guest.cx - 1),
+        if (w->tracked && w->position.x >= 0 && w->position.x < guest.cx &&
+            w->position.y >= 0 && w->position.y < guest.cy) {
+            p.x = clip.left + MulDiv(w->position.x,
                                      clip.right - clip.left - 1,
                                      MAX(guest.cx - 1, 1));
-            p.y = clip.top + MulDiv(CLAMP(w->position.y, 0, guest.cy - 1),
+            p.y = clip.top + MulDiv(w->position.y,
                                     clip.bottom - clip.top - 1,
                                     MAX(guest.cy - 1, 1));
         } else {
-            p.x = (clip.left + clip.right) / 2;
-            p.y = (clip.top + clip.bottom) / 2;
+            /* Keep the last physical pin until the guest reports a valid
+             * hotspot. Never turn an invalid position into an edge. */
+            w->tracked = false;
+            p.x = CLAMP(w->anchor.x, clip.left, clip.right - 1);
+            p.y = CLAMP(w->anchor.y, clip.top, clip.bottom - 1);
         }
         /* Raw Input remains unbounded even with the native cursor pinned at
          * the guest hotspot. This also avoids feeding host warps back as
@@ -206,13 +213,14 @@ static void wv_reclip(WinVkWindow *w, HWND hwnd)
         if (w->raw) {
             clip = (RECT){ p.x, p.y, p.x + 1, p.y + 1 };
         }
-        if (!MonitorFromPoint(p, MONITOR_DEFAULTTONULL) || !ClipCursor(&clip)) {
+        if (!MonitorFromPoint(p, MONITOR_DEFAULTTONULL) ||
+            (!EqualRect(&clip, &w->clip) && !ClipCursor(&clip))) {
             wv_ungrab(w, hwnd);
             return;
         }
         w->clip = clip;
+        w->anchor = p;
         if (!w->raw) {
-            w->anchor = p;
             SetCursorPos(p.x, p.y);
         }
     }
@@ -222,14 +230,19 @@ static void wv_reclip(WinVkWindow *w, HWND hwnd)
 static void wv_apply_cursor(WinVkWindow *w, HWND hwnd)
 {
     QEMUCursor *shape;
+    bool motion;
 
     AcquireSRWLockExclusive(&w->cursor_lock);
     shape = w->pending_shape;
     w->pending_shape = NULL;
-    w->position = w->pending_position;
-    w->visible = w->pending_visible;
-    if (w->pending_motion) {
-        w->tracked = w->grabbed && w->visible;
+    motion = w->pending_motion;
+    if (motion) {
+        w->position = w->pending_position;
+        w->visible = w->pending_visible;
+        /* A report queued before the first relative packet reached the
+         * input core can update the sprite, but cannot place or release it. */
+        w->tracked = w->grabbed && w->visible &&
+                     w->pending_grab == w->grab_id;
         w->pending_motion = false;
     }
     w->cursor_posted = false;
@@ -241,7 +254,7 @@ static void wv_apply_cursor(WinVkWindow *w, HWND hwnd)
     }
     /* The virtio GPU reports the sprite origin. Venera can report
      * negative coordinates when the hotspot is at the top or left. */
-    if (w->shape && w->visible && !w->absolute) {
+    if (motion && w->shape && w->tracked) {
         const QEMUCursor *c = w->shape;
 
         if (c->hot_x >= 0 && c->hot_x < c->width &&
@@ -259,14 +272,18 @@ static void wv_apply_cursor(WinVkWindow *w, HWND hwnd)
     }
 }
 
-static void wv_grab(WinVkWindow *w, HWND hwnd)
+static void wv_grab(WinVkWindow *w, HWND hwnd, POINT point)
 {
     RAWINPUTDEVICE mouse = { 1, 2, 0, hwnd };
 
-    /* A queued report from a previous grab can still update the sprite. */
-    AcquireSRWLockExclusive(&w->cursor_lock);
-    w->pending_motion = false;
-    ReleaseSRWLockExclusive(&w->cursor_lock);
+    if (!ClientToScreen(hwnd, &point)) {
+        wv_ungrab(w, hwnd);
+        return;
+    }
+    w->anchor = point;
+    w->grab_id++;
+    w->grab_time = GetTickCount();
+    w->raw_positioned = false;
     w->armed = w->reenter = w->tracked = false;
     w->grabbed = true;
     w->raw = w->native && RegisterRawInputDevices(&mouse, 1, sizeof(mouse));
@@ -340,7 +357,7 @@ static void wv_mouse(WinVkWindow *w, HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 wv_ungrab(w, hwnd);
                 return;
             }
-            wv_grab(w, hwnd);
+            wv_grab(w, hwnd, p);
         } else if (w->reenter && msg == WM_MOUSEMOVE && inside &&
                    !(wp & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON |
                            MK_XBUTTON1 | MK_XBUTTON2)) &&
@@ -354,7 +371,7 @@ static void wv_mouse(WinVkWindow *w, HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 PtInRect(&image, now)) {
                 SetCapture(hwnd);
                 if (GetCapture() == hwnd) {
-                    wv_grab(w, hwnd);
+                    wv_grab(w, hwnd, now);
                 }
             }
         }
@@ -374,7 +391,13 @@ static void wv_mouse(WinVkWindow *w, HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return;
     }
     if (msg == WM_MOUSEMOVE && w->grabbed) {
-        if (!w->raw && ClientToScreen(hwnd, &p) &&
+        POINT now;
+
+        /* ClipCursor and SetCursorPos can queue legacy motion. Only use
+         * live displacement from our pin when Raw Input is unavailable. */
+        if (!w->raw && wv_new_motion(w) &&
+            ClientToScreen(hwnd, &p) && GetCursorPos(&now) &&
+            now.x == p.x && now.y == p.y &&
             (p.x != w->anchor.x || p.y != w->anchor.y)) {
             wv_relative(w, hwnd, p.x - w->anchor.x, p.y - w->anchor.y);
             if (w->grabbed) {
