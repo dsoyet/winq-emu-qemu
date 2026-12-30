@@ -1,0 +1,2 @@
+- [ ] With a dedicated Android device, verify guest ADB access, transitions to Fastboot and Recovery, and return to Android. Record VID/PID changes and whether reattachment is required.
+- [ ] Verify USB unplug and reconnect on a dedicated Android device and confirm the host regains access after guest detach.

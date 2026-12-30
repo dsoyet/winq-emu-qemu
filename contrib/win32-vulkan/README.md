@@ -1,9 +1,9 @@
-# QEMU 11.2.0.1 for Windows x86_64
+# QEMU 11.2.0.2 for Windows x86_64
 
 Custom Win32 Vulkan distribution based on upstream QEMU v11.2.0
 (88504569ca0b866453260fbc01f7990bbbf40b47), Core V2.7 fork a1c87498d,
 and virglrenderer 1.3.0 (8bcec45ff8bd7e829522a245fb127079680c6980).
-Packaging revision 1. Independent of the official Windows distribution.
+Packaging revision 2. Independent of the official Windows distribution.
 
 Install with `scoop install dev/qemu -g` or extract the entire ZIP into one
 directory. Keep share and DLLs beside the executables. Requires Windows x64
@@ -29,13 +29,32 @@ No enrolled keys or private variable store included.
 Secure Boot requires separate guest configuration.
 
 Only qemu-system-x86_64, qemu-img and qemu-io are shipped. No other targets,
-TCG, SDL, GTK, VNC, curses, D-Bus display, plugins, guest agent, qemu-edid,
+TCG, SDL, GTK, VNC, SPICE, QXL, usbredir, curses, D-Bus display, plugins, guest agent, qemu-edid,
 qemu-nbd or qemu-storage-daemon. Existing synchronous scanout constraints
 apply. A producer must complete its writes before FLUSH.
 
+## USB passthrough
+
+This revision adds QEMU's libusb-backed usb-host device. Upgrade a global
+dev/qemu installation with `scoop update qemu -g`. Close running VMs first.
+Use `qemu-system-x86_64 -device usb-host,help` for the supported properties.
+The HMP command `info usbhost` lists host devices without attaching them.
+To pass a selected device to a guest, use an xHCI controller and specify
+its current bus and address, for example:
+
+```text
+-device qemu-xhci,id=xhci -device usb-host,bus=xhci.0,hostbus=BUS,hostaddr=ADDR
+```
+
+Replace BUS and ADDR with the numbers for the intended device. Passing a
+device to the guest can interrupt its use on the host. Enumeration alone
+does not establish that the Windows driver permits a claim. No drivers are
+installed or changed by this package. Android mode changes may change the
+device address or product ID. Physical Android testing is pending.
+
 ## Sources and rebuilding
 
-[Release and source archives](https://github.com/dsoyet/winq-emu-qemu/releases/tag/v11.2.0-win32-vulkan.1).
+[Release and source archives](https://github.com/dsoyet/winq-emu-qemu/releases/tag/v11.2.0-win32-vulkan.2).
 QEMU is GPL-2.0-only as a whole. See licenses for QEMU, virglrenderer,
 SeaBIOS, iPXE and DLL terms, and share/edk2-licenses.txt for EDK2.
 SeaBIOS supplies the VGA images. QEMU pc-bios/optionrom supplies the boot
@@ -48,6 +67,13 @@ from https://repo.msys2.org/mingw/ucrt64/ into dist/m20 (preserve ucrt64).
 Put the tagged QEMU tree at dist/m20/release-src, keycodemapdb f5772a62ec52591ff6870b7e8ef32482371f22c6
 in its subprojects/keycodemapdb and the renderer tree at dist/v1/native-renderer.
 Extract the companion dependency archive into dist/q-release/sources.
+The toolchain lock includes mingw-w64-ucrt-x86_64-libusb 1.0.30-1.
+Check the package SHA-256 against toolchain.sha256 before extraction.
+For a revision 1 workspace, add just that UCRT64 package and rerun the
+package task with the existing renderer. Fresh builds use --enable-libusb.
+Cached builds set the equivalent Meson option and check CONFIG_USB_LIBUSB.
+The companion archive contains mingw-w64-libusb-1.0.30-1.src.tar.zst
+(LGPL-2.1, see licenses/libusb/COPYING).
 Use LF line endings for shell scripts. From the workspace root in PowerShell:
 
 ```powershell

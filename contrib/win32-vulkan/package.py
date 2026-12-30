@@ -12,20 +12,20 @@ dist = Path("dist")
 ucrt = dist / "m20/ucrt64"
 build = dist / "m20/release-build"
 out = dist / "q-release"
-archive = out / "qemu-11.2.0.1-windows-x86_64.zip"
+archive = out / "qemu-11.2.0.2-windows-x86_64.zip"
 
 with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
     for name in ("qemu-system-x86_64.exe", "qemu-img.exe", "qemu-io.exe"):
         z.write(build / name, name)
     for name in """libbz2-1 libepoxy-0 libfdt-1 libffi-8 libgcc_s_seh-1 libgio-2.0-0
                    libglib-2.0-0 libgmodule-2.0-0 libgobject-2.0-0 libiconv-2 libintl-8
-                   libpcre2-8-0 libpixman-1-0 libslirp-0 libwinpthread-1 libz-1 libzstd""".split():
+                   libpcre2-8-0 libpixman-1-0 libslirp-0 libusb-1.0 libwinpthread-1 libz-1 libzstd""".split():
         z.write(ucrt / "bin" / (name + ".dll"), name + ".dll")
     renderer = "libvirglrenderer-1.dll"
     z.write(dist / "v1/native-renderer-build/src" / renderer, renderer)
     z.write(dist / "v1/native-renderer/COPYING", "licenses/virglrenderer.txt")
     for pkg in """libgcc libepoxy libwinpthread vulkan-headers bzip2 dtc libffi glib2
-                  libiconv gettext-runtime libslirp pcre2 pixman zlib zstd""".split():
+                  libiconv gettext-runtime libslirp libusb pcre2 pixman zlib zstd""".split():
         folder = ucrt / "share/licenses" / pkg
         if not folder.is_dir():
             raise FileNotFoundError(folder)
