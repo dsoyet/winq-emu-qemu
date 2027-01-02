@@ -103,6 +103,7 @@ endif
 system_ss.add(opengl)
 if win32_vulkan
   system_ss.add(files('win32-vulkan.c'), cc.find_library('gdi32'))
+  system_ss.add(when: spice_protocol, if_true: files('win32-clipboard.c'))
 endif
 if opengl.found()
   opengl_ss = ss.source_set()
