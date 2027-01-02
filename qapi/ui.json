@@ -1428,6 +1428,22 @@
   'data'    : { '*grab-mod'   : 'HotKeyMod' } }
 
 ##
+# @DisplayWin32Vulkan:
+#     Native Win32 Vulkan display options.
+#
+# @seamless: Release the mouse at a windowed guest edge when the
+#     guest reports its cursor position (default: true).
+#
+# @auto-recapture: Recapture on focused re-entry after an edge
+#     release (default: true).
+#
+# Since: 11.2
+##
+{ 'struct': 'DisplayWin32Vulkan',
+  'data': { '*seamless': 'bool', '*auto-recapture': 'bool' },
+  'if': 'CONFIG_WIN32_VULKAN' }
+
+##
 # @DisplayType:
 #     Display (user interface) type.
 #
@@ -1507,6 +1523,8 @@
                 '*gl'            : 'DisplayGLMode' },
   'discriminator' : 'type',
   'data'    : {
+      'win32-vulkan': { 'type': 'DisplayWin32Vulkan',
+                        'if': 'CONFIG_WIN32_VULKAN' },
       'gtk': { 'type': 'DisplayGTK', 'if': 'CONFIG_GTK' },
       'cocoa': { 'type': 'DisplayCocoa', 'if': 'CONFIG_COCOA' },
       'curses': { 'type': 'DisplayCurses', 'if': 'CONFIG_CURSES' },

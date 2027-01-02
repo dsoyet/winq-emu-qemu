@@ -78,6 +78,7 @@ struct WinVk {
     HANDLE thread;
     QemuConsole *con;
     struct WinVkWindow *window;
+    bool seamless, auto_recapture;
     VkSurfaceKHR surface;
     VkSwapchainKHR swap;
     bool suboptimal;
@@ -162,13 +163,14 @@ typedef struct WinVkWindow {
     SRWLOCK cursor_lock;
     QEMUCursor *pending_shape;
     POINT pending_position;
-    bool pending_visible, cursor_posted;
+    bool pending_visible, cursor_posted, pending_motion;
 
     uint64_t guest_size, client_size; /* atomic pairs of physical pixels */
 
     /* HWND thread only */
     bool teardown, fullscreen, raw_positioned, raw_virtual;
     bool running, absolute, armed, grabbed, raw;
+    bool seamless, auto_recapture, reenter, tracked;
     unsigned held;
     RECT clip;
     POINT anchor, position;
@@ -492,6 +494,8 @@ static void wv_post(WinVkWindow *w, HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
  * Raw Input owns relative motion only. Legacy messages supply the guest
  * tablet position, buttons and wheels, even for absolute raw devices.
  */
+static void wv_relative(WinVkWindow *w, HWND hwnd, int dx, int dy);
+
 static void wv_raw_motion(WinVkWindow *w, HWND hwnd, const RAWINPUT *data)
 {
     const RAWMOUSE *mouse = &data->data.mouse;
@@ -522,7 +526,7 @@ static void wv_raw_motion(WinVkWindow *w, HWND hwnd, const RAWINPUT *data)
         w->raw_positioned = false;
     }
     if (dx || dy) {
-        wv_post(w, hwnd, WM_INPUT, dx, dy);
+        wv_relative(w, hwnd, dx, dy);
     }
 }
 
@@ -609,6 +613,7 @@ static LRESULT CALLBACK wv_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     case WM_APP + 3:
         /* A different scanout aspect can move the bars without WM_SIZE. */
+        w->tracked = false;
         wv_reclip(w, hwnd);
         return 0;
     case WM_INPUT: {
@@ -670,6 +675,7 @@ static LRESULT CALLBACK wv_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 !SetWindowLongPtrW(hwnd, GWL_STYLE, WS_VISIBLE | WS_POPUP)) {
                 return 0;
             }
+            w->reenter = false;
             w->fullscreen = true;
             if (SetWindowPos(hwnd, HWND_TOP, r->left, r->top, r->right - r->left,
                              r->bottom - r->top, SWP_FRAMECHANGED)) {
@@ -920,6 +926,8 @@ static bool wv_window(WinVk *s)
     w->refs = 2; /* one for QEMU, one for wv_pump */
     InitializeSRWLock(&w->cursor_lock);
     w->native = s == primary;
+    w->seamless = s->seamless;
+    w->auto_recapture = s->auto_recapture;
     w->con = s->con;
     w->kbd = qkbd_state_init(w->con);
     event_notifier_init(&w->notify, 0);
@@ -2004,6 +2012,10 @@ static void wv_start(DisplayState *ds, DisplayOptions *opts)
     uint8_t uuid[16], *match = NULL;
 
     wv_set_dpi();
+    s->seamless = !opts->u.win32_vulkan.has_seamless ||
+                  opts->u.win32_vulkan.seamless;
+    s->auto_recapture = !opts->u.win32_vulkan.has_auto_recapture ||
+                        opts->u.win32_vulkan.auto_recapture;
     s->con = qemu_console_lookup_default();
     if (!s->con || !qemu_console_is_graphic(s->con) || !wv_window(s)) {
         error_report("winq-vk: a primary graphics console and HWND are required");
